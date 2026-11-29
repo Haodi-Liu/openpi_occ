@@ -1,8 +1,10 @@
 """Replay one effective RLBench demonstration in a fresh ppi process.
 
-Only ``run-replay`` is implemented here. It records recovery evidence for the
-reference-preparation step; it does not decide admission or run a model.
-NumPy/SciPy helpers can be imported without RLBench, JAX, or LeRobot.
+``run-replay`` is implemented here to record recovery evidence for the
+reference-preparation step; it also provides deployment-mode candidate
+execution helpers (``CANDIDATE_EXECUTION_RULE``) without admitting episodes or
+running a policy model. NumPy/SciPy helpers can be imported without RLBench,
+JAX, or LeRobot.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 EXECUTION_RULE = "joint16_gt_spans_gt_grasper_open_latch_settle_v3"
+CANDIDATE_EXECUTION_RULE = "deploy_action_mode_stateful_grasper_v1"
 POST_CLEAR_HOLD_COMMANDS = 10
 SIDES = ("left", "right")
 INDEX_KEYS = ("raw_observation_row", "raw_command_row", "physics_step", "command_kind")
@@ -27,6 +30,17 @@ INDEX_KEYS = ("raw_observation_row", "raw_command_row", "physics_step", "command
 
 def _read_json(path: Path) -> dict:
     return json.loads(path.read_text())
+
+
+def source_content_digest(paths: list[Path]) -> str:
+    """Bind recovery evidence to the raw demo, Scheme, variation and effective index."""
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(path.name.encode())
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
 
 
 def _finite(values: Any, name: str, shape: tuple | None = None) -> np.ndarray:
@@ -151,6 +165,153 @@ def settle_initial_state(scene: Any, steps: int) -> int:
     for _ in range(steps):
         scene.step()
     return steps
+
+
+class _CommandStepCapReachedError(Exception):
+    """Internal signal to stop a single over-long deployment command at its step cap."""
+
+
+def decode_candidate_joint16(action: Any, control: ControlState) -> tuple[np.ndarray, np.ndarray]:
+    """Apply gripper hysteresis without mutating control and convert left-first -> right-first."""
+    decoded = _finite(action, "decoded candidate joint16", (16,))
+    left_gripper = hysteresis(float(decoded[7]), control.previous["left"])
+    right_gripper = hysteresis(float(decoded[15]), control.previous["right"])
+    command = decoded.copy()
+    command[7] = left_gripper
+    command[15] = right_gripper
+    occ_action = np.concatenate((command[8:15], [right_gripper], command[:7], [left_gripper])).astype(np.float32)
+    return command, occ_action
+
+
+def actuate_stateful_grippers(scene: Any, control: ControlState, ee_action: Any, *, grasper: str) -> None:
+    """Execute discrete gripper transitions at deployment speed with GT-grasper-only attach."""
+    if grasper not in SIDES:
+        raise ValueError("grasper must be the left or right arm from the GT Scheme.")
+    targets_arr = _finite(ee_action, "bimanual gripper action", (2,))
+    if not np.isin(targets_arr, (0.0, 1.0)).all():
+        raise ValueError("Gripper action requires binary targets.")
+    targets = {"right": float(targets_arr[0]), "left": float(targets_arr[1])}
+    changed = {side: targets[side] != control.previous[side] for side in ("right", "left")}
+    for side in ("right", "left"):
+        if changed[side]:
+            control.open_done[side] = targets[side] == 1.0
+            control.previous[side] = targets[side]
+    if not (changed["right"] or changed["left"]):
+        return
+    for side in ("right", "left"):
+        if changed[side] and targets[side] == 1.0:
+            scene.robot.release_gripper(side)
+    right_done = False
+    left_done = False
+    while not (right_done and left_done):
+        if not right_done:
+            right_done = bool(scene.robot.actutate_gripper(targets["right"], 0.2, "right"))
+        if not left_done:
+            left_done = bool(scene.robot.actutate_gripper(targets["left"], 0.2, "left"))
+        scene.step()
+    if changed[grasper] and targets[grasper] == 0.0:
+        for obj in scene.task.get_graspable_objects():
+            scene.robot.grasp(obj, grasper)
+    if (changed["right"] and targets["right"] == 1.0) or (changed["left"] and targets["left"] == 1.0):
+        for _ in range(10):
+            scene.step()
+
+
+class StatefulCandidateGripper:
+    """Deployment-speed discrete gripper driven by commanded state transitions."""
+
+    def __init__(self, control: ControlState, grasper: str) -> None:
+        if grasper not in SIDES:
+            raise ValueError("grasper must be the left or right arm from the GT Scheme.")
+        self.control = control
+        self.grasper = grasper
+
+    def action(self, scene: Any, action: np.ndarray) -> None:
+        actuate_stateful_grippers(scene, self.control, action, grasper=self.grasper)
+
+    def action_shape(self, scene: Any) -> tuple[int, ...]:
+        del scene
+        return (2,)
+
+    def unimanual_action_shape(self, scene: Any) -> tuple[int, ...]:
+        del scene
+        return (1,)
+
+
+def hold_current_state(scene: Any, *, step: bool = False) -> None:
+    """Freeze arm targets to current joint positions and zero gripper velocities."""
+    for side in SIDES:
+        arm = getattr(scene.robot, side + "_arm")
+        arm.set_joint_target_positions(arm.get_joint_positions())
+        gripper = getattr(scene.robot, side + "_gripper")
+        gripper.set_joint_target_velocities([0.0] * len(gripper.joints))
+    if step:
+        scene.step()
+
+
+def make_candidate_action_mode(control: ControlState, grasper: str, *, executor: str = "joint") -> Any:
+    """Construct the deployment ActionMode paired with StatefulCandidateGripper."""
+    from rlbench.action_modes.action_mode import BimanualJointPositionActionMode
+    from rlbench.action_modes.action_mode import BimanualMoveArmThenGripper
+    from rlbench.action_modes.arm_action_modes import BimanualEndEffectorPoseViaPlanning
+    from rlbench.action_modes.arm_action_modes import BimanualJointPosition
+
+    gripper = StatefulCandidateGripper(control, grasper)
+    if executor == "joint":
+        return BimanualJointPositionActionMode(BimanualJointPosition(), gripper)
+    if executor == "ee":
+        arm = BimanualEndEffectorPoseViaPlanning(stop_on_task_success=False)
+        arm.set_callable_each_step(None)
+        return BimanualMoveArmThenGripper(arm, gripper)
+    raise ValueError(f"Unsupported candidate executor: {executor!r}.")
+
+
+def execute_candidate_command(
+    scene: Any,
+    action_mode: Any,
+    occ_action: Any,
+    *,
+    max_command_steps: int | None = None,
+    recoverable_errors: tuple[type[BaseException], ...] = (),
+) -> tuple[int, str | None]:
+    """Execute one candidate command naturally via deployment ActionMode, with step guards."""
+    if max_command_steps is not None and (
+        isinstance(max_command_steps, (bool, np.bool_))
+        or not isinstance(max_command_steps, (int, np.integer))
+        or max_command_steps <= 0
+    ):
+        raise ValueError("max_command_steps must be a positive integer.")
+    action = _finite(occ_action, "candidate action")
+    if action.ndim != 1:
+        raise ValueError(f"Expected 1D candidate action, got {action.shape}.")
+    steps = 0
+    note: str | None = None
+
+    def before_step() -> None:
+        if max_command_steps is not None and steps >= max_command_steps:
+            raise _CommandStepCapReachedError()
+
+    def after_step() -> None:
+        nonlocal steps
+        steps += 1
+
+    scene.register_before_step_callback(before_step)
+    scene.register_step_callback(after_step)
+    try:
+        try:
+            action_mode.action(scene, np.asarray(action, dtype=np.float32))
+        except _CommandStepCapReachedError:
+            hold_current_state(scene, step=False)
+            note = "step_cap_reached"
+        except recoverable_errors as exc:
+            note = repr(exc)
+        if steps == 0:
+            hold_current_state(scene, step=True)
+            note = note or "zero_progress"
+    finally:
+        scene.register_step_callback(None)
+        scene.register_before_step_callback(None)
+    return int(steps), note
 
 
 def phases_from_runs(runs: list[dict], num_nodes: int) -> np.ndarray:
@@ -316,6 +477,14 @@ def load_replay_inputs(export_episode_dir: Path, annotations_dir: Path, lerobot_
         "scheme": scheme,
         "action_semantics": metadata["action_semantics"],
         "sim_dt": float(source_dts[0]),
+        "source_content_sha256": source_content_digest(
+            [
+                source_dir / "low_dim_obs.pkl",
+                scheme_files[0],
+                source_dir / "variation_number.pkl",
+                export_episode_dir / metadata["effective_index_file"],
+            ]
+        ),
     }
     return ReplayInputs(demo, metadata, index, commands, clean_phase, dict(roles), identity)
 
@@ -376,6 +545,11 @@ def read_completed_state(scene: Any, roles: Mapping[str, str], points: dict, tas
 def ground_truth_geometry(scene: Any, inputs: ReplayInputs) -> tuple[np.ndarray, list[str]]:
     """Read original GT geometry; the replay supplies only the task-object ordering."""
     names = [obj.get_name() for obj, _ in scene.task._initial_objs_in_scene]  # noqa: SLF001
+    return ground_truth_geometry_from_names(inputs, names), names
+
+
+def ground_truth_geometry_from_names(inputs: ReplayInputs, names: list[str]) -> np.ndarray:
+    """Reconstruct full raw GT using the task-object order saved by a matching replay."""
     observations = [inputs.demo[int(row)] for row in inputs.index["raw_observation_row"]]
     if inputs.metadata["source_task_name"] == "bimanual_edge_phone":
         states = _finite(
@@ -386,7 +560,7 @@ def ground_truth_geometry(scene: Any, inputs: ReplayInputs) -> tuple[np.ndarray,
         geometry = -relative_pose(states[:, names.index("box_edge")], states[:, names.index("phone_edge")])[:, 1]
     else:
         geometry = _finite([obs.misc["grasp_position"][2] for obs in observations], "GT grasp height")
-    return geometry, names
+    return geometry
 
 
 def robot_contact_handles(scene: Any) -> dict[str, set[int]]:

@@ -384,3 +384,228 @@ def test_contact_handles_do_not_mix_shared_dual_panda_roots():
         "left": {10, 11, 12},
         "right": {20, 21, 22},
     }
+
+
+def _make_deploy_scene(actuate_steps: int = 7):
+    events = []
+    before_cb = None
+    after_cb = None
+    actuate_calls = {"left": 0, "right": 0}
+    arm_targets = {"left": np.zeros(7), "right": np.ones(7)}
+    arm_actual = {"left": np.zeros(7) + 0.1, "right": np.ones(7) + 0.1}
+
+    def arm(side):
+        return SimpleNamespace(
+            set_joint_target_positions=lambda value, s=side: events.append(
+                (s, "arm_target", np.array(value, copy=True))
+            ),
+            get_joint_positions=lambda s=side: arm_actual[s].copy(),
+        )
+
+    def gripper(side):
+        return SimpleNamespace(
+            joints=[1, 2],
+            set_joint_target_velocities=lambda vel, s=side: events.append((s, "gripper_vel", list(vel))),
+        )
+
+    def actuate(target, velocity, side):
+        actuate_calls[side] += 1
+        events.append((side, "actuate", target, velocity))
+        return actuate_calls[side] >= actuate_steps
+
+    def step():
+        if before_cb is not None:
+            before_cb()
+        events.append(("step",))
+        if after_cb is not None:
+            after_cb()
+
+    robot = SimpleNamespace(
+        left_arm=arm("left"),
+        right_arm=arm("right"),
+        left_gripper=gripper("left"),
+        right_gripper=gripper("right"),
+        actutate_gripper=actuate,
+        release_gripper=lambda side: events.append((side, "release")),
+        grasp=lambda obj, side: events.append((side, "grasp", obj)),
+    )
+
+    def register_before(fn):
+        nonlocal before_cb
+        before_cb = fn
+
+    def register_after(fn):
+        nonlocal after_cb
+        after_cb = fn
+
+    scene = SimpleNamespace(
+        robot=robot,
+        task=SimpleNamespace(get_graspable_objects=lambda: ["phone"]),
+        step=step,
+        register_before_step_callback=register_before,
+        register_step_callback=register_after,
+        arm_targets=arm_targets,
+    )
+    return scene, events, actuate_calls
+
+
+def test_decode_candidate_joint16_applies_hysteresis_and_reorders_without_mutating_state():
+    control = worker.ControlState(previous={"left": 1.0, "right": 0.0})
+    decoded = np.concatenate((np.arange(7, dtype=float), [0.5], np.arange(10, 17, dtype=float), [0.6]))
+    command, occ_action = worker.decode_candidate_joint16(decoded, control)
+    # 0.5 stays at previous (1.0 for left); 0.6 crosses >= 0.6 threshold to 1.0 for right.
+    assert command[7] == 1.0
+    assert command[15] == 1.0
+    assert control.previous == {"left": 1.0, "right": 0.0}
+    assert occ_action.dtype == np.float32
+    np.testing.assert_allclose(occ_action[:7], np.arange(10, 17, dtype=np.float32))
+    assert occ_action[7] == 1.0
+    np.testing.assert_allclose(occ_action[8:15], np.arange(7, dtype=np.float32))
+    assert occ_action[15] == 1.0
+
+    # Values <= 0.4 close.
+    close_decoded = np.concatenate((np.arange(7, dtype=float), [0.4], np.arange(10, 17, dtype=float), [0.5]))
+    command2, occ2 = worker.decode_candidate_joint16(close_decoded, control)
+    assert command2[7] == 0.0
+    assert command2[15] == 0.0
+    assert occ2[7] == 0.0
+    assert occ2[15] == 0.0
+
+
+def test_stateful_candidate_gripper_matches_deploy_timing_and_guards_wide_or_pusher_grasp():
+    scene, events, _ = _make_deploy_scene(actuate_steps=7)
+    control = worker.ControlState(previous={"left": 1.0, "right": 1.0})
+    gripper = worker.StatefulCandidateGripper(control, grasper="right")
+
+    # Unchanged command -> 0 extra steps.
+    gripper.action(scene, np.array([1.0, 1.0], dtype=np.float32))
+    assert events == []
+
+    # Grasper ("right") closes -> 7 steps at velocity=0.2, then grasp("phone", "right") after last step.
+    gripper.action(scene, np.array([0.0, 1.0], dtype=np.float32))
+    assert sum(e == ("step",) for e in events) == 7
+    assert all(e[3] == 0.2 for e in events if e[0] in ("left", "right") and e[1] == "actuate")
+    assert [e for e in events if len(e) > 1 and e[1] == "grasp"] == [("right", "grasp", "phone")]
+    assert events[-2:] == [("step",), ("right", "grasp", "phone")]
+    assert control.previous == {"left": 1.0, "right": 0.0}
+
+    # Repeated close stays 0 steps even if physical open_amount were > 0.9.
+    events.clear()
+    gripper.action(scene, np.array([0.0, 1.0], dtype=np.float32))
+    assert events == []
+
+    # Pusher ("left") closes -> actuates at 0.2 without calling grasp().
+    gripper.action(scene, np.array([0.0, 0.0], dtype=np.float32))
+    assert not any(len(e) > 1 and e[1] == "grasp" for e in events)
+    assert control.previous == {"left": 0.0, "right": 0.0}
+
+    # Open grasper -> release before actuation + 10 drop steps at the end.
+    events.clear()
+    gripper.action(scene, np.array([1.0, 0.0], dtype=np.float32))
+    assert events[0] == ("right", "release")
+    assert events[-10:] == [("step",)] * 10
+    assert control.previous == {"left": 0.0, "right": 1.0}
+    assert control.open_done["right"] is True
+
+
+def test_execute_candidate_command_counts_steps_caps_single_command_and_recovers_zero_progress():
+    scene, events, _ = _make_deploy_scene()
+
+    def multi_step_mode(num_steps: int):
+        def _act(sc, act):
+            del act
+            for _ in range(num_steps):
+                sc.step()
+
+        return SimpleNamespace(action=_act)
+
+    # Normal multi-step execution returns exact step count and note=None.
+    steps, note = worker.execute_candidate_command(scene, multi_step_mode(4), np.zeros(16))
+    assert (steps, note) == (4, None)
+
+    # max_command_steps truncates only the over-long command and freezes state without extra steps.
+    events.clear()
+    steps_capped, note_capped = worker.execute_candidate_command(
+        scene, multi_step_mode(10), np.zeros(16), max_command_steps=3
+    )
+    assert (steps_capped, note_capped) == (3, "step_cap_reached")
+    assert sum(e == ("step",) for e in events) == 3
+    assert any(e[1] == "arm_target" for e in events if len(e) > 1)
+    assert any(e[1] == "gripper_vel" and e[2] == [0.0, 0.0] for e in events if len(e) > 1)
+
+    # Next command executes normally after a capped command.
+    steps_next, note_next = worker.execute_candidate_command(
+        scene, multi_step_mode(2), np.zeros(16), max_command_steps=3
+    )
+    assert (steps_next, note_next) == (2, None)
+
+    # Recoverable zero-progress exception falls back to 1 hold step and logs repr(exc).
+    class FakePlanError(Exception):
+        pass
+
+    failing_mode = SimpleNamespace(action=lambda sc, act: (_ for _ in ()).throw(FakePlanError("no ik")))
+    events.clear()
+    steps_err, note_err = worker.execute_candidate_command(
+        scene, failing_mode, np.zeros(16), recoverable_errors=(FakePlanError,)
+    )
+    assert steps_err == 1
+    assert "FakePlanError('no ik')" in note_err
+    assert sum(e == ("step",) for e in events) == 1
+
+    # Zero steps without exception also falls back to 1 hold step with note="zero_progress".
+    noop_mode = SimpleNamespace(action=lambda sc, act: None)
+    steps_noop, note_noop = worker.execute_candidate_command(scene, noop_mode, np.zeros(16))
+    assert (steps_noop, note_noop) == (1, "zero_progress")
+
+    # Unlisted errors propagate and still clean up callbacks.
+    with pytest.raises(RuntimeError, match="fatal"):
+        worker.execute_candidate_command(
+            scene,
+            SimpleNamespace(action=lambda sc, act: (_ for _ in ()).throw(RuntimeError("fatal"))),
+            np.zeros(16),
+            recoverable_errors=(FakePlanError,),
+        )
+
+
+def test_make_candidate_action_mode_configures_joint_and_ee_modes(monkeypatch):
+    recorded = {}
+
+    class FakeArmJoint:
+        pass
+
+    class FakeArmEE:
+        def __init__(self, *, stop_on_task_success):
+            recorded["stop_on_task_success"] = stop_on_task_success
+
+        def set_callable_each_step(self, cb):
+            recorded["callable_each_step"] = cb
+
+    modules = {
+        "rlbench": SimpleNamespace(),
+        "rlbench.action_modes": SimpleNamespace(),
+        "rlbench.action_modes.action_mode": SimpleNamespace(
+            BimanualJointPositionActionMode=lambda arm, gripper: ("joint_mode", arm, gripper),
+            BimanualMoveArmThenGripper=lambda arm, gripper: ("ee_mode", arm, gripper),
+        ),
+        "rlbench.action_modes.arm_action_modes": SimpleNamespace(
+            BimanualJointPosition=FakeArmJoint,
+            BimanualEndEffectorPoseViaPlanning=FakeArmEE,
+        ),
+    }
+    for name, mod in modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    control = worker.ControlState(previous={"left": 1.0, "right": 1.0})
+    joint_mode = worker.make_candidate_action_mode(control, "left", executor="joint")
+    assert joint_mode[0] == "joint_mode"
+    assert isinstance(joint_mode[1], FakeArmJoint)
+    assert isinstance(joint_mode[2], worker.StatefulCandidateGripper)
+    assert joint_mode[2].grasper == "left"
+
+    ee_mode = worker.make_candidate_action_mode(control, "right", executor="ee")
+    assert ee_mode[0] == "ee_mode"
+    assert isinstance(ee_mode[1], FakeArmEE)
+    assert recorded == {"stop_on_task_success": False, "callable_each_step": None}
+
+    with pytest.raises(ValueError, match="Unsupported candidate executor"):
+        worker.make_candidate_action_mode(control, "right", executor="unknown")
