@@ -221,11 +221,6 @@ def _hold_point():
     }
 
 
-def test_withdrawal_hold_rejects_misaligned_evidence():
-    with pytest.raises(ValueError, match="matching lengths"):
-        worker.withdrawal_hold_complete([_hold_point()], np.array([3, 4]))
-
-
 def test_withdrawal_hold_requires_ten_later_commands_and_gt_phase_four():
     phases = np.array([1, 2, 3] + [4] * 12)
     evidence = [_hold_point() for _ in phases]

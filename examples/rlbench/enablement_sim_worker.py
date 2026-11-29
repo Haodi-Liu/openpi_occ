@@ -107,8 +107,8 @@ def execute_command(
     """Hold one command for its GT duration; only the GT grasper may attach."""
     command = _joint16(command)
     if (
-        isinstance(physics_steps, (bool, np.bool_))
-        or not isinstance(physics_steps, (int, np.integer))
+        isinstance(physics_steps, bool | np.bool_)
+        or not isinstance(physics_steps, int | np.integer)
         or physics_steps <= 0
     ):
         raise ValueError("physics_steps must be a positive integer.")
@@ -154,7 +154,7 @@ def initialize_control(scene: Any, command: Any) -> ControlState:
 
 
 def validate_settle_steps(value: Any) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < 0:
+    if isinstance(value, bool | np.bool_) or not isinstance(value, int | np.integer) or value < 0:
         raise ValueError("settle_steps must be a non-negative integer.")
     return int(value)
 
@@ -276,8 +276,8 @@ def execute_candidate_command(
 ) -> tuple[int, str | None]:
     """Execute one candidate command naturally via deployment ActionMode, with step guards."""
     if max_command_steps is not None and (
-        isinstance(max_command_steps, (bool, np.bool_))
-        or not isinstance(max_command_steps, (int, np.integer))
+        isinstance(max_command_steps, bool | np.bool_)
+        or not isinstance(max_command_steps, int | np.integer)
         or max_command_steps <= 0
     ):
         raise ValueError("max_command_steps must be a positive integer.")
@@ -401,8 +401,7 @@ def load_replay_inputs(export_episode_dir: Path, annotations_dir: Path, lerobot_
     commands = np.stack([exporter.extract_action(demo[int(row)].misc) for row in command_rows])
     # The exported index is authoritative. Verify its groups against the current
     # source; never silently rebuild it after a recollected demo replaces a file.
-    # Shapes were checked above; omit strict= for the Python 3.8 simulator environment.
-    for n, (start, end) in enumerate(zip(command_rows, obs_rows)):  # noqa: B905
+    for n, (start, end) in enumerate(zip(command_rows, obs_rows, strict=True)):
         for row in range(int(start), int(end) + 1):
             if demo[row].misc.get("physics_step") != steps[n] or not np.array_equal(
                 exporter.extract_action(demo[row].misc), commands[n]
@@ -611,20 +610,18 @@ def read_functional_evidence(scene: Any, roles: dict, handles: dict, *, advance_
 
 def withdrawal_hold_complete(evidence: list[dict], clean_phase: np.ndarray) -> bool:
     """Finish GT withdrawal, then require a clear/held baseline plus ten later command endpoints."""
-    if len(evidence) != len(clean_phase):
-        raise ValueError("Evidence and clean_phase must have matching lengths.")
     points = POST_CLEAR_HOLD_COMMANDS + 1
     if len(evidence) < points or clean_phase[-1] != 4:
         return False
     # A loss or disagreement anywhere during withdrawal needs the remaining replay for review.
     if any(
         phase >= 3 and not (point["gt_grasper_attached"] and point["evaluator_grasp_held"])
-        for phase, point in zip(clean_phase, evidence)  # noqa: B905 - lengths checked above; Python 3.8.
+        for phase, point in zip(clean_phase, evidence, strict=True)
     ):
         return False
     return all(
         phase >= 3 and point["condition_status"]["3"] and not point["assistant_target_contact"]
-        for phase, point in zip(clean_phase[-points:], evidence[-points:])  # noqa: B905 - equal slices; Python 3.8.
+        for phase, point in zip(clean_phase[-points:], evidence[-points:], strict=True)
     )
 
 

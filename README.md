@@ -83,21 +83,20 @@ training host. Keep its `replan_steps` consistent with evaluation; timing and
 provenance mismatches are rejected. Without `OPENPI_CHECKPOINT_BASE_DIR`, native
 RLBench training writes to `./checkpoints` (ignored by Git).
 
-For the Docker shell, the scripts derive the checkout path automatically and use
-`${XDG_DATA_HOME:-$HOME/.local/share}/openpi_occ` for external files by default:
+The Docker launcher defaults to the host's `/raid` layout. On other hosts, set
+`OPENPI_ROOT`, `OPENPI_OCC_ROOT`, `OPENPI_RLBENCH_TRAIN_ROOT`, and
+`OPENPI_RLBENCH_EVAL_ROOT` to existing directories, and `OPENPI_DOCKER_HOME` to
+a writable storage directory before running these commands from the checkout.
 
 ```bash
-# Set OCC_TIMING_FILE as above when using oracle scripts.
-# Set OPENPI_RLBENCH_TRAIN_ROOT / OPENPI_RLBENCH_EVAL_ROOT only if needed.
 source scripts/docker/setup_host_layout.sh
 docker build -t openpi_server -f scripts/docker/serve_policy.Dockerfile .
 bash scripts/docker/enter_openpi_server.sh 0
 ```
 
-The shell launcher mounts the timing YAML read-only and passes its container path
-to `OCC_TIMING_FILE`. Raw training/evaluation data mounts are optional and read-only.
-Override `OPENPI_DOCKER_HOME` and the individual exported path variables before
-sourcing the setup script when using another storage layout.
+The launcher mounts both raw datasets read-only. To run oracle scripts, place
+the active timing YAML in a mounted directory and set `OCC_TIMING_FILE` to its
+path inside the container.
 
 ## Verification
 

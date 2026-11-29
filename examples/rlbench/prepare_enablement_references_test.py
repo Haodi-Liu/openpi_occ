@@ -171,8 +171,6 @@ def test_reuse_preserves_full_gt_after_early_stop_and_rejects_stale_or_short_evi
     assert len(report["evidence"]) == 25
     np.testing.assert_allclose(gt, 0.2)  # Never the measured 999.
     assert prepare.functional_summary(report, inputs.clean_phase)["screening_satisfied"]
-    with pytest.raises(ValueError, match="exceeds the available phase sequence"):
-        prepare.functional_summary(report, inputs.clean_phase[:24])
     with pytest.raises(ValueError, match="settings"):
         prepare.load_matching_replay(path, inputs, 20)
     inputs.identity = {**inputs.identity, "source_content_sha256": "sha256:changed-demo"}

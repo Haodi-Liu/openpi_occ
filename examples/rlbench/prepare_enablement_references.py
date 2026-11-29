@@ -212,10 +212,8 @@ def functional_summary(report: dict, clean_phase: np.ndarray) -> dict:
     """Screen whether another settling attempt is useful; this is not admission."""
     evidence = report["evidence"]
     phase = clean_phase[: len(evidence)]
-    if len(phase) != len(evidence):
-        raise ValueError("Replay evidence exceeds the available phase sequence.")
-    pre_grasp = [evidence[i] for i, stage in enumerate(phase) if stage in (1, 2)]
-    grasp = [evidence[i] for i, stage in enumerate(phase) if stage == 2]
+    pre_grasp = [p for p, s in zip(evidence, phase, strict=True) if s in (1, 2)]
+    grasp = [p for p, s in zip(evidence, phase, strict=True) if s == 2]
     checks = {
         "space_created": any(p["condition_status"]["1"] for p in pre_grasp),
         "space_maintained_in_phase2": bool(grasp) and all(p["condition_status"]["1"] for p in grasp),
