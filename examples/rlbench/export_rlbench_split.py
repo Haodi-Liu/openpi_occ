@@ -1,3 +1,4 @@
+# ruff: noqa: UP038 -- this exporter also runs in Python 3.8 ppi environments.
 """Export RLBench raw demos into an intermediate numpy/json format.
 
 This script is intended to run in an environment where `import rlbench` works
@@ -14,11 +15,11 @@ The output format is intentionally simple:
         phase_before_action.npy
         phase_after_action.npy
         meta.json
-        effective_index.npz  # Only with --effective_commands.
+        effective_index.npz
 
 Where:
-- `T` is the number of observation nodes: raw frames by default, or recorded
-  boundaries after physical advancement (including the initial state) with `--effective_commands`.
+- `T` is the number of observation nodes: recorded boundaries after physical advancement,
+  including the initial state.
 - `state.npy` has shape `(T - 1, 16)` and stores the current-step
   left-first joint state:
   `[left_joint_positions7, left_gripper, right_joint_positions7, right_gripper]`.
@@ -46,6 +47,7 @@ import json
 from pathlib import Path
 import pickle
 import re
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -60,7 +62,6 @@ except ImportError as exc:  # pragma: no cover - exercised in real environment
 
 CAMERA_DIRS = ("front_rgb", "wrist_left_rgb", "wrist_right_rgb")
 EPISODE_RE = re.compile(r"episode(\d+)$")
-ACTION_SEMANTICS = "executed_joint_target_commanded_gripper"
 EFFECTIVE_ACTION_SEMANTICS = "executed_joint_target_commanded_gripper_effective_v2"
 PHASE_VALUES = frozenset({1, 2, 3, 4})
 PHASE_SEMANTICS = "observation_phase_type_before_after_action"
@@ -145,9 +146,9 @@ def extract_phase(misc: dict[str, Any]) -> int:
 def build_effective_index(demo: Any) -> dict[str, np.ndarray]:
     """Keep every recorded boundary with physical advancement; merge zero-step records."""
     values = [obs.misc.get("physics_step") for obs in demo]
-    if len(values) < 2 or any(
-        isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) for value in values
-    ):
+    if len(values) < 2:
+        raise TimingAmbiguityError("Fewer than two observations; no physical command.")
+    if any(isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) for value in values):
         raise TimingAmbiguityError("Missing integer physics_step.")
     steps = np.asarray(values, dtype=np.int64)
     if steps[0] != 0 or np.any(np.diff(steps) < 0):
@@ -176,13 +177,13 @@ def build_effective_index(demo: Any) -> dict[str, np.ndarray]:
 
 
 def extract_transitions(
-    demo: Any, index: dict[str, np.ndarray] | None = None
+    demo: Any, index: dict[str, np.ndarray]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Align state/phase-before with the command and phase-after."""
     if len(demo) < 2:
         raise ValueError("Demo must contain at least two observations.")
-    obs_rows = np.arange(len(demo)) if index is None else index["raw_observation_row"]
-    command_rows = np.arange(len(demo)) if index is None else index["raw_command_row"]
+    obs_rows = index["raw_observation_row"]
+    command_rows = index["raw_command_row"]
     states = np.asarray(
         [extract_state(demo[int(row)]) for row in obs_rows[:-1]],
         dtype=np.float32,
@@ -247,7 +248,7 @@ def build_image_path(ep_dir: Path, camera_dir: str, step_idx: int) -> Path:
     return image_path
 
 
-def export_episode(ep_dir: Path, out_dir: Path, task_name: str, *, effective_commands: bool = False) -> dict[str, Any]:
+def export_episode(ep_dir: Path, out_dir: Path, task_name: str) -> dict[str, Any]:
     """Export one RLBench episode into the intermediate format."""
     episode_match = EPISODE_RE.fullmatch(ep_dir.name)
     if episode_match is None:
@@ -257,39 +258,35 @@ def export_episode(ep_dir: Path, out_dir: Path, task_name: str, *, effective_com
     descriptions = load_pickle(ep_dir / "variation_descriptions.pkl")
     variation_number = load_pickle(ep_dir / "variation_number.pkl")
 
-    if len(demo) < 2:
-        raise ValueError(f"Episode {ep_dir} has only {len(demo)} observations; need at least 2.")
-
     task_prompt = normalize_task_prompt(descriptions, task_name)
 
-    index = build_effective_index(demo) if effective_commands else None
+    index = build_effective_index(demo)
     states, actions, phase_before, phase_after = extract_transitions(demo, index)
-    obs_rows = np.arange(len(demo)) if index is None else index["raw_observation_row"]
+    obs_rows = index["raw_observation_row"]
     image_paths: dict[str, list[str]] = {camera_dir: [] for camera_dir in CAMERA_DIRS}
 
     for step_idx in range(len(states)):
         for camera_dir in CAMERA_DIRS:
             image_paths[camera_dir].append(str(build_image_path(ep_dir, camera_dir, int(obs_rows[step_idx]))))
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=False)
     np.save(out_dir / "state.npy", states)
     np.save(out_dir / "actions.npy", actions)
     np.save(out_dir / "phase_before_action.npy", phase_before)
     np.save(out_dir / "phase_after_action.npy", phase_after)
-    if index is not None:
-        np.savez(out_dir / "effective_index.npz", **index)
+    np.savez(out_dir / "effective_index.npz", **index)
 
     metadata = {
         "task": task_prompt,
         "source_task_name": task_name,
         "source_episode_number": int(episode_match.group(1)),
         "variation_number": coerce_int(variation_number),
-        "action_semantics": EFFECTIVE_ACTION_SEMANTICS if index is not None else ACTION_SEMANTICS,
+        "action_semantics": EFFECTIVE_ACTION_SEMANTICS,
         "phase_semantics": PHASE_SEMANTICS,
         "source_episode_dir": str(ep_dir.resolve()),
         "num_observations": len(obs_rows),
         "raw_num_observations": len(demo),
-        "effective_index_file": "effective_index.npz" if index is not None else None,
+        "effective_index_file": "effective_index.npz",
         "num_transitions": len(states),
         "front_rgb": image_paths["front_rgb"],
         "wrist_left_rgb": image_paths["wrist_left_rgb"],
@@ -305,9 +302,7 @@ def export_episode(ep_dir: Path, out_dir: Path, task_name: str, *, effective_com
     }
 
 
-def export_task(
-    data_dir: Path, split: str, output_dir: Path, task_name: str, *, effective_commands: bool = False
-) -> dict[str, Any]:
+def export_task(data_dir: Path, split: str, output_dir: Path, task_name: str) -> dict[str, Any]:
     task_episode_root = data_dir / f"{task_name}.{split}" / "all_variations" / "episodes"
     if not task_episode_root.is_dir():
         raise FileNotFoundError(f"Task split directory not found: {task_episode_root}")
@@ -327,9 +322,7 @@ def export_task(
 
     for episode_dir in episode_dirs:
         try:
-            summary = export_episode(
-                episode_dir, task_output_root / episode_dir.name, task_name, effective_commands=effective_commands
-            )
+            summary = export_episode(episode_dir, task_output_root / episode_dir.name, task_name)
         except TimingAmbiguityError as exc:
             pending.append({"source_episode_dir": str(episode_dir.resolve()), "reason": str(exc)})
             print(f"[{task_name}] pending {episode_dir.name}: {exc}")
@@ -343,7 +336,7 @@ def export_task(
         "num_episodes": exported_count,
         "pending": pending,
         "num_transitions": total_transitions,
-        "output_dir": str(task_output_root.resolve()),
+        "num_source_episodes": len(episode_dirs),
     }
 
 
@@ -351,11 +344,6 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data_dir", required=True, help="Root directory containing <task>.<split> folders.")
     parser.add_argument("--split", required=True, choices=["train", "val", "test"])
-    parser.add_argument(
-        "--effective_commands",
-        action="store_true",
-        help="Keep recorded command boundaries and merge zero-step duplicates.",
-    )
     parser.add_argument(
         "--output_dir", required=True, help="Root output directory for the exported intermediate format."
     )
@@ -371,26 +359,32 @@ def main() -> None:
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Data directory does not exist: {data_dir}")
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if output_dir.exists():
+        raise FileExistsError(f"Export directory already exists: {output_dir}")
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    task_summaries = [
-        export_task(data_dir, args.split, output_dir, task_name, effective_commands=args.effective_commands)
-        for task_name in args.tasks
-    ]
-
-    total_episodes = sum(item["num_episodes"] for item in task_summaries)
-    total_transitions = sum(item["num_transitions"] for item in task_summaries)
-    report = {
-        "split": args.split,
-        "data_dir": str(data_dir),
-        "output_dir": str(output_dir),
-        "tasks": task_summaries,
-        "total_episodes": total_episodes,
-        "total_transitions": total_transitions,
-        "total_pending_episodes": sum(len(item["pending"]) for item in task_summaries),
-    }
-    report_json = json.dumps(report, ensure_ascii=False, indent=2)
-    (output_dir / "export_report.json").write_text(report_json + "\n")
+    # Publish the split and its report together so an interrupted export cannot be built.
+    with tempfile.TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-") as temporary:
+        staged = Path(temporary) / "export"
+        staged.mkdir()
+        task_summaries = []
+        for task in args.tasks:
+            summary = export_task(data_dir, args.split, staged, task)
+            summary["output_dir"] = str(output_dir / args.split / task)
+            task_summaries.append(summary)
+        report = {
+            "split": args.split,
+            "action_semantics": EFFECTIVE_ACTION_SEMANTICS,
+            "data_dir": str(data_dir),
+            "output_dir": str(output_dir),
+            "tasks": task_summaries,
+            "total_episodes": sum(item["num_episodes"] for item in task_summaries),
+            "total_transitions": sum(item["num_transitions"] for item in task_summaries),
+            "total_pending_episodes": sum(len(item["pending"]) for item in task_summaries),
+        }
+        report_json = json.dumps(report, ensure_ascii=False, indent=2)
+        (staged / "export_report.json").write_text(report_json + "\n")
+        staged.rename(output_dir)
     print(report_json)
 
 

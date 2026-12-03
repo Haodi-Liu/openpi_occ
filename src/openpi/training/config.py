@@ -847,7 +847,7 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         checkpoint_base_dir=os.environ.get("OPENPI_CHECKPOINT_BASE_DIR", "./checkpoints"),
         # Fresh-run budget. The oracle wrapper may only increase it explicitly when resuming.
-        num_train_steps=60_001,
+        num_train_steps=50_001,
         save_interval=5_000,
         keep_period=5_000,
         # Exposed to the closed-loop client via WebsocketPolicyServer so the

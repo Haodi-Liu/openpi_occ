@@ -39,20 +39,7 @@ def _manifest() -> dict:
     }
 
 
-def _provenance(
-    manifest: dict,
-    timing: rlbench_timing.TimingContract,
-    *,
-    train_scope: str = "action_only",
-) -> dict:
-    if train_scope == "action_only":
-        schema_version = 1
-        trainable_protocol = oracle.ACTION_TRAINABLE_PROTOCOL
-    elif train_scope == "full_model":
-        schema_version = 2
-        trainable_protocol = oracle.FULL_MODEL_TRAINABLE_PROTOCOL
-    else:
-        raise ValueError(train_scope)
+def _provenance(manifest: dict, timing: rlbench_timing.TimingContract) -> dict:
     policy_metadata = {
         "action_layout": rlbench_policy.RLBENCH_ACTION_LAYOUT,
         "language_condition": oracle.LANGUAGE_CONDITION,
@@ -63,7 +50,6 @@ def _provenance(
         "sidecar_manifest_digest": manifest["manifest_digest"],
     }
     provenance = {
-        "schema_version": schema_version,
         **policy_metadata,
         "policy_metadata": policy_metadata,
         "repo_id": manifest["repo_id"],
@@ -82,9 +68,10 @@ def _provenance(
         "source_checkpoint_resolved": "/checkpoints/pi05_base",
         "source_vlm_fingerprint": "sha256:source-vlm",
         "source_action_fingerprint": "sha256:source-action",
+        "checkpoint_vlm_fingerprint": "sha256:trained-vlm",
         "checkpoint_action_fingerprint": "sha256:trained-action",
         "checkpoint_step": 17_999,
-        "action_trainable_protocol": trainable_protocol,
+        "action_trainable_protocol": oracle.FULL_MODEL_TRAINABLE_PROTOCOL,
         "optimization_contract": {
             "optimizer_type": "AdamW",
             "optimizer": {"clip_gradient_norm": 1.0},
@@ -100,8 +87,6 @@ def _provenance(
         "lerobot_version": "0.test",
         **timing.to_metadata(),
     }
-    if train_scope == "full_model":
-        provenance["checkpoint_vlm_fingerprint"] = "sha256:trained-vlm"
     return checkpoint_fingerprint.seal_provenance(provenance)
 
 
@@ -109,7 +94,7 @@ def test_oracle_checkpoint_provenance_requires_exact_protocol_and_digests() -> N
     manifest = _manifest()
     timing = _timing()
     provenance = _provenance(manifest, timing)
-    assert server.validate_checkpoint_provenance(provenance, manifest=manifest, timing=timing) == "action_only"
+    server.validate_checkpoint_provenance(provenance, manifest=manifest, timing=timing)
 
     for key, bad_value in (
         ("language_condition", f"{oracle.LANGUAGE_CONDITION}__mismatch"),
@@ -123,7 +108,7 @@ def test_oracle_checkpoint_provenance_requires_exact_protocol_and_digests() -> N
 
     changed = copy.deepcopy(provenance)
     changed["high_level_prompt_protocol"] = "retired"
-    with pytest.raises(ValueError, match="retired generated-subtask fields"):
+    with pytest.raises(ValueError, match="provenance fields mismatch"):
         server.validate_checkpoint_provenance(changed, manifest=manifest, timing=timing)
 
     changed = copy.deepcopy(provenance)
@@ -141,22 +126,29 @@ def test_oracle_checkpoint_requires_full_action_chunk_loss_protocol() -> None:
         server.validate_checkpoint_provenance(provenance, manifest=manifest, timing=timing)
 
 
-def test_full_model_checkpoint_uses_schema_two_and_its_own_vlm_fingerprint() -> None:
+@pytest.mark.parametrize(
+    ("legacy_field", "legacy_value", "error"),
+    [
+        ("schema_version", 2, "provenance fields mismatch"),
+        ("schema_version", 1, "provenance fields mismatch"),
+        ("action_trainable_protocol", "pi05_action_allowlist", "mismatch for action_trainable_protocol"),
+    ],
+)
+def test_server_rejects_legacy_checkpoint_contracts(legacy_field, legacy_value, error) -> None:
     manifest = _manifest()
     timing = _timing()
-    provenance = _provenance(manifest, timing, train_scope="full_model")
+    stored = checkpoint_fingerprint.seal_provenance({**_provenance(manifest, timing), legacy_field: legacy_value})
+    with pytest.raises(ValueError, match=error):
+        server.validate_checkpoint_provenance(stored, manifest=manifest, timing=timing)
 
-    assert server.validate_checkpoint_provenance(provenance, manifest=manifest, timing=timing) == "full_model"
 
-    changed = copy.deepcopy(provenance)
-    changed["action_trainable_protocol"] = oracle.ACTION_TRAINABLE_PROTOCOL
-    with pytest.raises(ValueError, match="Unsupported checkpoint training contract"):
-        server.validate_checkpoint_provenance(changed, manifest=manifest, timing=timing)
-
-    missing_vlm = copy.deepcopy(provenance)
-    del missing_vlm["checkpoint_vlm_fingerprint"]
+def test_checkpoint_requires_its_own_vlm_fingerprint() -> None:
+    manifest = _manifest()
+    timing = _timing()
+    provenance = _provenance(manifest, timing)
+    del provenance["checkpoint_vlm_fingerprint"]
     with pytest.raises(ValueError, match="provenance fields mismatch"):
-        server.validate_checkpoint_provenance(missing_vlm, manifest=manifest, timing=timing)
+        server.validate_checkpoint_provenance(provenance, manifest=manifest, timing=timing)
 
 
 def test_checkpoint_requires_structured_optimization_contract() -> None:
@@ -213,8 +205,8 @@ def test_server_metadata_exposes_the_verified_subtask_table() -> None:
     )
 
     assert metadata["action_layout"] == rlbench_policy.RLBENCH_ACTION_LAYOUT
-    assert metadata["train_scope"] == "action_only"
-    assert metadata["action_trainable_protocol"] == oracle.ACTION_TRAINABLE_PROTOCOL
+    assert "train_scope" not in metadata
+    assert metadata["action_trainable_protocol"] == oracle.FULL_MODEL_TRAINABLE_PROTOCOL
     assert metadata["checkpoint_step"] == provenance["checkpoint_step"]
     assert metadata["source_vlm_fingerprint"] == provenance["source_vlm_fingerprint"]
     assert metadata["checkpoint_vlm_fingerprint"] == "sha256:actual-vlm"
@@ -224,23 +216,6 @@ def test_server_metadata_exposes_the_verified_subtask_table() -> None:
     assert metadata["norm_stats_sha256"] == provenance["norm_stats_sha256"]
     assert metadata["subtask_texts"] == manifest["subtask_texts"]
     assert metadata["subtask_texts_sha256"] == manifest["subtask_texts_sha256"]
-
-
-def test_server_metadata_exposes_full_model_vlm_identity() -> None:
-    manifest = _manifest()
-    provenance = _provenance(manifest, _timing(), train_scope="full_model")
-
-    metadata = server._build_server_metadata(  # noqa: SLF001
-        provenance,
-        manifest,
-        actual_vlm=provenance["checkpoint_vlm_fingerprint"],
-        actual_action=provenance["checkpoint_action_fingerprint"],
-    )
-
-    assert metadata["train_scope"] == "full_model"
-    assert metadata["action_trainable_protocol"] == oracle.FULL_MODEL_TRAINABLE_PROTOCOL
-    assert metadata["source_vlm_fingerprint"] == provenance["source_vlm_fingerprint"]
-    assert metadata["checkpoint_vlm_fingerprint"] == provenance["checkpoint_vlm_fingerprint"]
 
 
 def test_counterfactual_record_selection_is_task_balanced() -> None:

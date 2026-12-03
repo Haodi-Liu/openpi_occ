@@ -1,4 +1,4 @@
-"""Train the π0.5 action path on deterministic oracle-phase text."""
+"""Fine-tune the full π0.5 model on deterministic oracle-phase text."""
 
 from __future__ import annotations
 
@@ -9,8 +9,7 @@ import importlib.metadata
 import json
 import logging
 import pathlib
-import re
-from typing import Any, Literal
+from typing import Any
 
 import flax.nnx as nnx
 import jax
@@ -21,7 +20,6 @@ import tyro
 from openpi.models import model as _model
 from openpi.policies import rlbench_policy
 from openpi.shared import checkpoint_fingerprint
-from openpi.shared import nnx_utils
 from openpi.shared import rlbench_timing
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
@@ -59,15 +57,15 @@ class Args:
     source_checkpoint_dir: str
     norm_assets_dir: str
     annotations_dir: str
-    train_scope: Literal["action_only", "full_model"] = "action_only"
     num_train_steps: int | None = None
     batch_size: int | None = None
     save_interval: int | None = None
     keep_period: int | None = None
-    fsdp_devices: int = 4
+    fsdp_devices: int | None = None
     wandb_enabled: bool = False
     preflight_only: bool = False
     resume: bool = False
+    checkpoint_base_dir: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -89,25 +87,8 @@ class VerifiedOfficialCheckpointWeightLoader(weight_loaders.WeightLoader):
         return loaded
 
 
-def action_only_freeze_filter() -> nnx.filterlib.Filter:
-    """Freeze everything except the existing π0.5 action allowlist."""
-    trainable = nnx.Any(
-        nnx_utils.PathRegex(r"PaliGemma/llm/.*_1(?:/.*)?"),
-        nnx_utils.PathRegex(r"(?:action_in_proj|action_out_proj|time_mlp_in|time_mlp_out)/.*"),
-    )
-    return nnx.Not(trainable)
-
-
-def _training_contract(train_scope: str) -> tuple[int, str]:
-    if train_scope == "action_only":
-        return 1, oracle.ACTION_TRAINABLE_PROTOCOL
-    if train_scope == "full_model":
-        return 2, oracle.FULL_MODEL_TRAINABLE_PROTOCOL
-    raise ValueError(f"Unsupported train_scope: {train_scope!r}.")
-
-
 def _optimization_contract(base: _config.TrainConfig) -> dict[str, Any]:
-    """Seal the actual optimizer, LR schedule, and EMA setting used by both train scopes."""
+    """Record the optimizer, learning rate schedule, and EMA used for this run."""
     return {
         "optimizer_type": type(base.optimizer).__name__,
         "optimizer": dataclasses.asdict(base.optimizer),
@@ -118,11 +99,18 @@ def _optimization_contract(base: _config.TrainConfig) -> dict[str, Any]:
 
 
 def resolve_base_train_config(args: Args) -> _config.TrainConfig:
-    """Load pi05_rlbench and apply only explicitly provided budget overrides."""
+    """Inherit pi05_rlbench settings unless the caller overrides them."""
     base = _config.get_config(rlbench_timing.RLBENCH_CONFIG_NAME)
     overrides = {
         field: value
-        for field in ("num_train_steps", "batch_size", "save_interval", "keep_period")
+        for field in (
+            "num_train_steps",
+            "batch_size",
+            "save_interval",
+            "keep_period",
+            "fsdp_devices",
+            "checkpoint_base_dir",
+        )
         if (value := getattr(args, field)) is not None
     }
     return dataclasses.replace(base, **overrides)
@@ -203,10 +191,8 @@ def validate_inputs_and_build_provenance(
         "action_loss_protocol": oracle.ACTION_LOSS_PROTOCOL,
         "sidecar_manifest_digest": manifest["manifest_digest"],
     }
-    checkpoint_schema, trainable_protocol = _training_contract(args.train_scope)
     provenance = checkpoint_fingerprint.seal_provenance(
         {
-            "schema_version": checkpoint_schema,
             **policy_metadata,
             "policy_metadata": policy_metadata,
             "repo_id": manifest["repo_id"],
@@ -225,13 +211,13 @@ def validate_inputs_and_build_provenance(
             "source_checkpoint_resolved": str(source_dir),
             "source_vlm_fingerprint": source_vlm_fingerprint,
             "source_action_fingerprint": source_action_fingerprint,
-            "action_trainable_protocol": trainable_protocol,
+            "action_trainable_protocol": oracle.FULL_MODEL_TRAINABLE_PROTOCOL,
             "optimization_contract": _optimization_contract(base),
             "num_train_steps": base.num_train_steps,
             "batch_size": base.batch_size,
             "save_interval": base.save_interval,
             "keep_period": base.keep_period,
-            "fsdp_devices": args.fsdp_devices,
+            "fsdp_devices": base.fsdp_devices,
             "lerobot_version": importlib.metadata.version("lerobot"),
             **timing.to_metadata(),
         }
@@ -290,9 +276,7 @@ def build_train_config(
             expected_vlm_fingerprint=provenance["source_vlm_fingerprint"],
             expected_action_fingerprint=provenance["source_action_fingerprint"],
         ),
-        freeze_filter=action_only_freeze_filter() if args.train_scope == "action_only" else nnx.Nothing(),
-        ema_decay=base.ema_decay,
-        fsdp_devices=args.fsdp_devices,
+        freeze_filter=nnx.Nothing(),
         wandb_enabled=args.wandb_enabled,
         resume=args.resume,
         overwrite=False,
@@ -300,47 +284,15 @@ def build_train_config(
     )
 
 
-def validate_trainable_parameter_paths(
-    config: _config.TrainConfig,
-    train_scope: str,
-) -> tuple[str, ...]:
-    """Materialize shapes only and prove the trainable tree matches the selected scope."""
+def validate_trainable_parameter_paths(config: _config.TrainConfig) -> tuple[str, ...]:
+    """Check the complete parameter tree using shapes only."""
     abstract_model = nnx.eval_shape(config.model.create, jax.random.key(0))
     trainable = nnx.state(abstract_model, config.trainable_filter).flat_state()
+    all_params = nnx.state(abstract_model, nnx.Param).flat_state()
+    if not trainable or trainable.keys() != all_params.keys():
+        raise ValueError("B1 requires all nnx.Param leaves to be trainable.")
     paths = tuple(sorted("/".join(map(str, path)) for path in trainable))
-    if not paths:
-        raise ValueError("The selected train scope exposed no trainable parameters.")
-
-    if train_scope == "full_model":
-        all_params = nnx.state(abstract_model, nnx.Param).flat_state()
-        all_paths = tuple(sorted("/".join(map(str, path)) for path in all_params))
-        if paths != all_paths:
-            raise ValueError("full_model did not expose exactly all nnx.Param leaves.")
-        logging.info("Verified all %d model parameter leaves are trainable.", len(paths))
-        return paths
-
-    if train_scope != "action_only":
-        raise ValueError(f"Unsupported train_scope: {train_scope!r}.")
-    allowed = re.compile(
-        r"(?:PaliGemma/llm/.*_1(?:/.*)?|(?:action_in_proj|action_out_proj|time_mlp_in|time_mlp_out)/.*)"
-    )
-    unexpected = [path for path in paths if allowed.fullmatch(path) is None]
-    if unexpected:
-        raise ValueError(f"Freeze filter exposed non-action parameters: {unexpected}.")
-    required_families = (
-        "PaliGemma/llm/",
-        "action_in_proj/",
-        "action_out_proj/",
-        "time_mlp_in/",
-        "time_mlp_out/",
-    )
-    missing = [family for family in required_families if not any(path.startswith(family) for path in paths)]
-    if missing:
-        raise ValueError(f"Freeze filter omitted required action parameter families: {missing}.")
-    forbidden = ("PaliGemma/img/", "PaliGemma/llm/embedder/")
-    if any(path.startswith(forbidden) for path in paths):
-        raise ValueError("Freeze filter exposed the vision encoder or tied embedder.")
-    logging.info("Verified %d trainable action leaves.", len(paths))
+    logging.info("Verified all %d model parameter leaves are trainable.", len(paths))
     return paths
 
 
@@ -422,9 +374,7 @@ def validate_resume_provenance(config: _config.TrainConfig, expected: dict[str, 
     stored = checkpoint_fingerprint.load_checkpoint_provenance(latest)
     if stored.get("checkpoint_step") != int(latest.name):
         raise ValueError("Latest checkpoint directory and checkpoint_step provenance disagree.")
-    required_checkpoint_fingerprints = {"checkpoint_action_fingerprint"}
-    if expected["action_trainable_protocol"] == oracle.FULL_MODEL_TRAINABLE_PROTOCOL:
-        required_checkpoint_fingerprints.add("checkpoint_vlm_fingerprint")
+    required_checkpoint_fingerprints = {"checkpoint_action_fingerprint", "checkpoint_vlm_fingerprint"}
     missing = sorted(required_checkpoint_fingerprints - stored.keys())
     if missing:
         raise ValueError(f"Latest checkpoint provenance is missing fingerprints: {missing}.")
@@ -473,6 +423,8 @@ def validate_resume_provenance(config: _config.TrainConfig, expected: dict[str, 
 
 
 def _validate_args(args: Args, base: _config.TrainConfig) -> None:
+    if not base.checkpoint_base_dir.strip():
+        raise ValueError("checkpoint_base_dir must be a non-empty path.")
     name = args.exp_name.strip()
     if not name or name != args.exp_name or pathlib.PurePath(name).name != name or name in {".", ".."}:
         raise ValueError("exp_name must be a non-empty single path component without surrounding whitespace.")
@@ -481,7 +433,7 @@ def _validate_args(args: Args, base: _config.TrainConfig) -> None:
         "batch_size": base.batch_size,
         "save_interval": base.save_interval,
         "keep_period": base.keep_period,
-        "fsdp_devices": args.fsdp_devices,
+        "fsdp_devices": base.fsdp_devices,
     }
     for field, value in positive.items():
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -491,8 +443,8 @@ def _validate_args(args: Args, base: _config.TrainConfig) -> None:
     device_count = jax.device_count()
     if base.batch_size % device_count != 0:
         raise ValueError(f"batch_size={base.batch_size} must be divisible by device_count={device_count}.")
-    if args.fsdp_devices > device_count or device_count % args.fsdp_devices != 0:
-        raise ValueError(f"fsdp_devices={args.fsdp_devices} must divide device_count={device_count}.")
+    if device_count % base.fsdp_devices != 0:
+        raise ValueError(f"fsdp_devices={base.fsdp_devices} must divide device_count={device_count}.")
 
 
 def _load_norm_provenance(path: pathlib.Path) -> dict[str, Any]:
@@ -541,7 +493,7 @@ def main(args: Args) -> None:
     base = resolve_base_train_config(args)
     manifest, provenance = validate_inputs_and_build_provenance(args, timing, base)
     config = build_train_config(args, timing, base, manifest, provenance)
-    validate_trainable_parameter_paths(config, args.train_scope)
+    validate_trainable_parameter_paths(config)
     validate_resume_provenance(config, provenance)
     allowed_prompts = frozenset(
         text for task_texts in manifest["subtask_texts"].values() for text in task_texts.values()

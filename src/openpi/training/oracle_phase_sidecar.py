@@ -20,7 +20,6 @@ SCHEMA_VERSION = 1
 LANGUAGE_CONDITION = "oracle_phase_text"
 ACTION_LOSS_PROTOCOL = "pi05_full_action_chunk"
 SAMPLING_PROTOCOL = "uniform_included_frame_shuffle"
-ACTION_TRAINABLE_PROTOCOL = "pi05_action_allowlist"
 FULL_MODEL_TRAINABLE_PROTOCOL = "pi05_full_model_finetune"
 TRAIN_CONFIG_NAME = "pi05_rlbench_oracle_phase"
 TASKS = (
@@ -97,14 +96,8 @@ MANIFEST_FILENAME = "manifest.json"
 PHASE_SEMANTICS = "observation_phase_type_before_after_action"
 PERSISTENCE_FORMULA = "ceil(0.6 * replan_steps)"
 PHASE_ALIGNMENT = "phase_before_action[t]=observation[t];phase_after_action[t]=observation[t+1]"
-BOUNDARY_RULE = "persistence_then_first_phase_entries_with_manual_raw_boundaries"
-# Zero-based raw observation rows; each boundary is the first row of the new phase.
-MANUAL_RAW_BOUNDARIES = {
-    ("bimanual_pick_fork", 90): (120, 214, 253),
-    ("bimanual_pick_plate", 12): (97, 211, 245),
-    ("bimanual_pick_plate", 49): (109, 210, 257),
-    ("bimanual_pick_plate", 68): (80, 210, 253),
-}
+BOUNDARY_RULE = "persistence_then_first_phase_entries"
+BUILD_REPORT_PATH = pathlib.Path("meta/rlbench_build_report.json")
 ANCHOR_RULE = "every_action_frame_uses_one_transition_from_previous_open_closed_k_window_else_current_phase"
 ROLE_WORD_POLICY = "task_specific_functional_arm_roles"
 
@@ -502,46 +495,66 @@ def validate_raw_observation_rows(rows: Any, num_nodes: int) -> np.ndarray:
     return rows.astype(np.int64, copy=False)
 
 
-def assess_source_episode(
-    raw: Any,
-    num_actions: int,
-    replan_steps: int,
-    *,
-    source_task_name: str,
-    source_episode_number: int,
-    raw_observation_row: Any = None,
-) -> EpisodeDecision:
-    """Keep automatic passes; repair exclusions at first phase entries; manual rows take priority."""
+def assess_source_episode(raw: Any, num_actions: int, replan_steps: int) -> EpisodeDecision:
+    """Keep automatic passes. Recheck exclusions at the first observed entries into phases 2, 3 and 4."""
     raw_array = _validate_phase_sequence_length(raw, num_actions, "raw_phases")
-    rows = validate_raw_observation_rows(raw_observation_row, len(raw_array))
     automatic = assess_episode(raw_array, num_actions, replan_steps)
-    manual = MANUAL_RAW_BOUNDARIES.get((source_task_name, source_episode_number))
-    if manual is not None:
-        boundaries = np.asarray(manual, dtype=np.int64)
-        phase_source = "manual_raw_boundaries"
-    elif automatic.included:
+    if automatic.included:
         return automatic
-    else:
-        first_entries = []
-        for phase in (2, 3, 4):
-            # Earlier regressions do not change where this phase first begins.
-            hits = np.flatnonzero(raw_array == phase)
-            if not len(hits):
-                return automatic
-            first_entries.append(int(rows[hits[0]]))
-        boundaries = np.asarray(first_entries, dtype=np.int64)
-        if np.any(np.diff(boundaries) <= 0):
-            return automatic
-        phase_source = "first_transitions"
 
-    # Relabel only the existing effective nodes. A merged group uses its final raw row.
-    relabeled = (np.searchsorted(boundaries, rows, side="right") + 1).astype(np.int8)
-    decision = assess_episode(relabeled, num_actions, replan_steps)
+    first_entries = []
+    for phase in PHASE_VALUES[1:]:
+        hits = np.flatnonzero(raw_array == phase)
+        if not len(hits):
+            return automatic
+        first_entries.append(int(hits[0]))
+    if np.any(np.diff(first_entries) <= 0):
+        return automatic
+
+    relabeled = np.searchsorted(first_entries, np.arange(len(raw_array)), side="right") + 1
+    repaired = assess_episode(relabeled, num_actions, replan_steps)
     return dataclasses.replace(
-        decision,
-        phase_source=phase_source,
-        automatic_exclusion_reasons=automatic.reasons,
+        repaired, phase_source="first_transitions", automatic_exclusion_reasons=automatic.reasons
     )
+
+
+def build_episode_record(
+    task: str, number: int, num_actions: int, decision: EpisodeDecision | None, *, phase_filter: bool
+) -> dict[str, Any]:
+    """Describe one source episode before assigning LeRobot row numbers."""
+    return {
+        "source_task_name": task,
+        "source_episode_number": number,
+        "num_actions": num_actions,
+        "phase_passed": decision.included if decision is not None else None,
+        "phase_source": decision.phase_source if decision is not None else "not_audited",
+        "boundaries": list(decision.boundaries) if decision is not None else [],
+        "reasons": list(decision.reasons) if decision is not None else [],
+        "automatic_exclusion_reasons": list(decision.automatic_exclusion_reasons) if decision is not None else [],
+        "written_to_repo": not phase_filter or (decision is not None and decision.included),
+    }
+
+
+def make_build_report(
+    split: str, action_semantics: str, replan_steps: int | None, episodes: list[dict[str, Any]], *, phase_filter: bool
+) -> dict[str, Any]:
+    written = [episode for episode in episodes if episode["written_to_repo"]]
+    return {
+        "split": split,
+        "action_semantics": action_semantics,
+        "phase_filtering_enabled": phase_filter,
+        "replan_steps": replan_steps,
+        "persistence": persistence_for_replan_steps(replan_steps) if replan_steps is not None else None,
+        "boundary_rule": BOUNDARY_RULE if replan_steps is not None else None,
+        "candidate_episode_count": len(episodes),
+        "written_episode_count": len(written),
+        "excluded_episode_count": len(episodes) - len(written),
+        "phase_failed_episode_count": (
+            sum(episode["phase_passed"] is False for episode in episodes) if replan_steps is not None else None
+        ),
+        "num_dataset_rows": sum(episode["num_actions"] for episode in written),
+        "episodes": episodes,
+    }
 
 
 def make_episode_audit(
@@ -568,14 +581,7 @@ def make_episode_audit(
     raw_array = validate_phase_array(raw_phases, "raw_phases")
     num_actions = len(raw_array) - 1
     rows = validate_raw_observation_rows(raw_observation_row, len(raw_array))
-    recomputed = assess_source_episode(
-        raw_array,
-        num_actions,
-        replan_steps,
-        source_task_name=source_task_name,
-        source_episode_number=source_episode_number,
-        raw_observation_row=rows,
-    )
+    recomputed = assess_source_episode(raw_array, num_actions, replan_steps)
     if _decision_signature(decision) != _decision_signature(recomputed):
         raise ValueError("Episode decision does not match the supplied raw phases.")
     persistence = persistence_for_replan_steps(replan_steps)
@@ -1118,14 +1124,8 @@ def _validate_quality_and_records(
             raise ValueError(f"Persistence mismatch at audit {expected_episode_index}.")
         raw = _phases_from_run_dicts(audit["raw_runs"], num_actions + 1, "raw_runs")
         clean = _phases_from_run_dicts(audit["clean_runs"], num_actions + 1, "clean_runs")
-        decision = assess_source_episode(
-            raw,
-            num_actions,
-            int(manifest["replan_steps"]),
-            source_task_name=task,
-            source_episode_number=source_number,
-            raw_observation_row=audit["raw_observation_row"],
-        )
+        validate_raw_observation_rows(audit["raw_observation_row"], num_actions + 1)
+        decision = assess_source_episode(raw, num_actions, int(manifest["replan_steps"]))
         if audit["phase_source"] != decision.phase_source or audit["automatic_exclusion_reasons"] != list(
             decision.automatic_exclusion_reasons
         ):

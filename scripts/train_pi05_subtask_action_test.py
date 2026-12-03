@@ -26,7 +26,6 @@ def _args(tmp_path, source_dir) -> trainer.Args:
         source_checkpoint_dir=str(source_dir),
         norm_assets_dir=str(tmp_path / "norm"),
         annotations_dir=str(tmp_path / "sidecar"),
-        fsdp_devices=1,
     )
 
 
@@ -97,11 +96,10 @@ def test_norm_provenance_requires_the_complete_dataset() -> None:
         )
 
 
-@pytest.mark.parametrize("train_scope", ["action_only", "full_model"])
-def test_build_train_config_inherits_base_budget_and_allows_explicit_smoke_overrides(tmp_path, train_scope) -> None:
+def test_build_train_config_inherits_base_and_trains_all_parameters(tmp_path) -> None:
     source_dir = tmp_path / "pi05_base"
     (source_dir / "params").mkdir(parents=True)
-    args = dataclasses.replace(_args(tmp_path, source_dir), train_scope=train_scope)
+    args = _args(tmp_path, source_dir)
     timing = _timing()
     manifest = {"repo_id": "local/oracle"}
     provenance = {
@@ -116,10 +114,10 @@ def test_build_train_config_inherits_base_budget_and_allows_explicit_smoke_overr
 
     assert config.name == oracle.TRAIN_CONFIG_NAME
     assert config.model.action_horizon == timing.action_horizon
-    for field in ("num_train_steps", "batch_size", "save_interval", "keep_period"):
+    for field in ("num_train_steps", "batch_size", "save_interval", "keep_period", "fsdp_devices"):
         assert getattr(base, field) == getattr(configured_base, field)
         assert getattr(config, field) == getattr(configured_base, field)
-    assert base.checkpoint_base_dir == configured_base.checkpoint_base_dir
+    assert base.checkpoint_base_dir == configured_base.checkpoint_base_dir == "./checkpoints"
     assert config.checkpoint_base_dir == configured_base.checkpoint_base_dir
     assert config.ema_decay == base.ema_decay == configured_base.ema_decay == 0.999
     assert config.data.repo_id == "local/oracle"
@@ -129,11 +127,7 @@ def test_build_train_config_inherits_base_budget_and_allows_explicit_smoke_overr
     assert config.data.base_config.prompt_from_task
     assert config.data.base_config.subtask_annotations_dir == str((tmp_path / "sidecar").resolve())
     assert config.data.base_config.subtask_replan_steps == timing.replan_steps
-    assert trainer._training_contract("action_only") == (1, oracle.ACTION_TRAINABLE_PROTOCOL)  # noqa: SLF001
-    assert trainer._training_contract("full_model") == (  # noqa: SLF001
-        2,
-        oracle.FULL_MODEL_TRAINABLE_PROTOCOL,
-    )
+    assert trainer.validate_trainable_parameter_paths(config)
     assert trainer._optimization_contract(base) == {  # noqa: SLF001
         "optimizer_type": type(base.optimizer).__name__,
         "optimizer": dataclasses.asdict(base.optimizer),
@@ -144,16 +138,24 @@ def test_build_train_config_inherits_base_budget_and_allows_explicit_smoke_overr
 
     smoke_args = dataclasses.replace(
         args,
+        checkpoint_base_dir=str(tmp_path / "runs"),
         num_train_steps=2,
         batch_size=16,
         save_interval=1,
         keep_period=1,
+        fsdp_devices=2,
     )
     smoke_base = trainer.resolve_base_train_config(smoke_args)
     assert smoke_base.num_train_steps == 2
     assert smoke_base.batch_size == 16
     assert smoke_base.save_interval == 1
     assert smoke_base.keep_period == 1
+    smoke_config = trainer.build_train_config(smoke_args, timing, smoke_base, manifest, provenance)
+    assert smoke_config.fsdp_devices == smoke_base.fsdp_devices == 2
+    assert smoke_config.checkpoint_dir == tmp_path / "runs" / config.name / args.exp_name
+    empty = dataclasses.replace(args, checkpoint_base_dir=" ")
+    with pytest.raises(ValueError, match="checkpoint_base_dir"):
+        trainer._validate_args(empty, trainer.resolve_base_train_config(empty))  # noqa: SLF001
 
 
 def test_resume_requires_exact_immutable_provenance_and_allows_budget_extension(tmp_path) -> None:
@@ -167,24 +169,23 @@ def test_resume_requires_exact_immutable_provenance_and_allows_budget_extension(
     )
     expected = checkpoint_fingerprint.seal_provenance(
         {
-            "schema_version": 1,
             "repo_id": "local/oracle",
             "num_train_steps": 18_000,
             "source_action_fingerprint": "sha256:source",
-            "action_trainable_protocol": oracle.ACTION_TRAINABLE_PROTOCOL,
+            "action_trainable_protocol": oracle.FULL_MODEL_TRAINABLE_PROTOCOL,
             "optimization_contract": {"optimizer": "sealed"},
         }
     )
     step_dir = config.checkpoint_dir / "1999"
     _write_finalized_local_orbax_step(step_dir)
-    checkpoint_fingerprint.write_checkpoint_provenance(
-        step_dir / "assets",
-        {
-            **expected,
-            "checkpoint_step": 1999,
-            "checkpoint_action_fingerprint": "sha256:trained",
-        },
-    )
+    saved = {
+        **expected,
+        "checkpoint_step": 1999,
+        "checkpoint_vlm_fingerprint": "sha256:trained-vlm",
+        "checkpoint_action_fingerprint": "sha256:trained-action",
+    }
+    assets = step_dir / "assets"
+    checkpoint_fingerprint.write_checkpoint_provenance(assets, saved)
 
     assert trainer.validate_resume_provenance(config, expected) == step_dir
 
@@ -205,15 +206,15 @@ def test_resume_requires_exact_immutable_provenance_and_allows_budget_extension(
     with pytest.raises(ValueError, match="optimization_contract"):
         trainer.validate_resume_provenance(config, changed_optimization)
 
-    full_model = checkpoint_fingerprint.seal_provenance(
-        {
-            **expected,
-            "schema_version": 2,
-            "action_trainable_protocol": oracle.FULL_MODEL_TRAINABLE_PROTOCOL,
-        }
-    )
+    for field, old_value in (("schema_version", 2), ("action_trainable_protocol", "pi05_action_allowlist")):
+        checkpoint_fingerprint.write_checkpoint_provenance(assets, {**saved, field: old_value})
+        with pytest.raises(ValueError, match=field):
+            trainer.validate_resume_provenance(config, expected)
+
+    del saved["checkpoint_vlm_fingerprint"]
+    checkpoint_fingerprint.write_checkpoint_provenance(assets, saved)
     with pytest.raises(ValueError, match="checkpoint_vlm_fingerprint"):
-        trainer.validate_resume_provenance(config, full_model)
+        trainer.validate_resume_provenance(config, expected)
 
 
 def test_resume_budget_must_leave_a_step_after_the_latest_checkpoint(tmp_path) -> None:
@@ -227,11 +228,10 @@ def test_resume_budget_must_leave_a_step_after_the_latest_checkpoint(tmp_path) -
     )
     expected = checkpoint_fingerprint.seal_provenance(
         {
-            "schema_version": 1,
             "repo_id": "local/oracle",
             "num_train_steps": 2_000,
             "source_action_fingerprint": "sha256:source",
-            "action_trainable_protocol": oracle.ACTION_TRAINABLE_PROTOCOL,
+            "action_trainable_protocol": oracle.FULL_MODEL_TRAINABLE_PROTOCOL,
             "optimization_contract": {"optimizer": "sealed"},
         }
     )
@@ -242,6 +242,7 @@ def test_resume_budget_must_leave_a_step_after_the_latest_checkpoint(tmp_path) -
         {
             **expected,
             "checkpoint_step": 1999,
+            "checkpoint_vlm_fingerprint": "sha256:trained-vlm",
             "checkpoint_action_fingerprint": "sha256:trained",
         },
     )

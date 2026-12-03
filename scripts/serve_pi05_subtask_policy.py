@@ -57,30 +57,13 @@ class RequirePromptInOracleTable(transforms.DataTransformFn):
         return {**data, "prompt": prompt}
 
 
-def _checkpoint_train_scope(provenance: Mapping[str, Any]) -> str:
-    contract = (
-        provenance.get("schema_version"),
-        provenance.get("action_trainable_protocol"),
-    )
-    if contract == (1, oracle.ACTION_TRAINABLE_PROTOCOL):
-        return "action_only"
-    if contract == (2, oracle.FULL_MODEL_TRAINABLE_PROTOCOL):
-        return "full_model"
-    raise ValueError(f"Unsupported checkpoint training contract: {contract!r}.")
-
-
 def validate_checkpoint_provenance(
     provenance: Mapping[str, Any],
     *,
     manifest: Mapping[str, Any],
     timing: rlbench_timing.TimingContract,
-) -> str:
+) -> None:
     """Require the exact oracle protocols and all immutable artifact bindings."""
-    train_scope = _checkpoint_train_scope(provenance)
-    schema_version = 1 if train_scope == "action_only" else 2
-    trainable_protocol = (
-        oracle.ACTION_TRAINABLE_PROTOCOL if train_scope == "action_only" else oracle.FULL_MODEL_TRAINABLE_PROTOCOL
-    )
     policy_metadata = {
         "action_layout": rlbench_policy.RLBENCH_ACTION_LAYOUT,
         "language_condition": oracle.LANGUAGE_CONDITION,
@@ -91,7 +74,6 @@ def validate_checkpoint_provenance(
         "sidecar_manifest_digest": manifest["manifest_digest"],
     }
     required = {
-        "schema_version": schema_version,
         **policy_metadata,
         "policy_metadata": policy_metadata,
         "repo_id": manifest["repo_id"],
@@ -105,7 +87,7 @@ def validate_checkpoint_provenance(
         "sampling_protocol": oracle.SAMPLING_PROTOCOL,
         "norm_asset_id": manifest["repo_id"],
         "source_checkpoint_id": checkpoint_fingerprint.OFFICIAL_PI05_BASE_ID,
-        "action_trainable_protocol": trainable_protocol,
+        "action_trainable_protocol": oracle.FULL_MODEL_TRAINABLE_PROTOCOL,
         **timing.to_metadata(),
     }
     for key, expected in required.items():
@@ -114,18 +96,13 @@ def validate_checkpoint_provenance(
                 f"Checkpoint provenance mismatch for {key}: checkpoint={provenance.get(key)!r}, expected={expected!r}."
             )
 
-    forbidden = {"action_loss_horizon", "subtask_replan_steps"}
-    forbidden.update(key for key in provenance if key.startswith("high_level_"))
-    if forbidden.intersection(provenance):
-        raise ValueError(
-            f"Checkpoint contains retired generated-subtask fields: {sorted(forbidden.intersection(provenance))}."
-        )
     expected_fields = set(required) | {
         "norm_stats_sha256",
         "norm_provenance_digest",
         "source_checkpoint_resolved",
         "source_vlm_fingerprint",
         "source_action_fingerprint",
+        "checkpoint_vlm_fingerprint",
         "checkpoint_action_fingerprint",
         "checkpoint_step",
         "num_train_steps",
@@ -137,8 +114,6 @@ def validate_checkpoint_provenance(
         "optimization_contract",
         "provenance_digest",
     }
-    if train_scope == "full_model":
-        expected_fields.add("checkpoint_vlm_fingerprint")
     if set(provenance) != expected_fields:
         raise ValueError(
             f"Checkpoint provenance fields mismatch: got={sorted(provenance)}, expected={sorted(expected_fields)}."
@@ -149,10 +124,9 @@ def validate_checkpoint_provenance(
         "norm_provenance_digest",
         "source_vlm_fingerprint",
         "source_action_fingerprint",
+        "checkpoint_vlm_fingerprint",
         "checkpoint_action_fingerprint",
     )
-    if train_scope == "full_model":
-        digest_fields += ("checkpoint_vlm_fingerprint",)
     for key in digest_fields:
         value = provenance.get(key)
         if not isinstance(value, str) or not value.startswith(checkpoint_fingerprint.FINGERPRINT_PREFIX):
@@ -190,12 +164,6 @@ def validate_checkpoint_provenance(
         raise ValueError(f"Checkpoint provenance has invalid checkpoint_step: {checkpoint_step!r}.")
     if checkpoint_step >= provenance["num_train_steps"]:
         raise ValueError("checkpoint_step lies outside the sealed training budget.")
-    if (
-        train_scope == "action_only"
-        and provenance["checkpoint_action_fingerprint"] == provenance["source_action_fingerprint"]
-    ):
-        raise ValueError("Checkpoint action parameters are unchanged from the official source.")
-    return train_scope
 
 
 def _build_server_metadata(
@@ -207,7 +175,6 @@ def _build_server_metadata(
     """Expose the verified action and oracle-text contracts to the OCC client."""
     return {
         **provenance["policy_metadata"],
-        "train_scope": _checkpoint_train_scope(provenance),
         "action_trainable_protocol": provenance["action_trainable_protocol"],
         "checkpoint_step": provenance["checkpoint_step"],
         "source_vlm_fingerprint": provenance["source_vlm_fingerprint"],
@@ -238,7 +205,7 @@ def create_verified_oracle_action_policy(
         raise ValueError("Oracle action serving accepts only the JAX Orbax checkpoint produced by this trainer.")
 
     provenance = checkpoint_fingerprint.load_checkpoint_provenance(checkpoint_dir)
-    train_scope = validate_checkpoint_provenance(provenance, manifest=manifest, timing=timing)
+    validate_checkpoint_provenance(provenance, manifest=manifest, timing=timing)
     if provenance["checkpoint_step"] != int(checkpoint_dir.name):
         raise ValueError("Checkpoint directory name and checkpoint_step provenance disagree.")
 
@@ -250,17 +217,10 @@ def create_verified_oracle_action_policy(
     model_state = nnx.state(model)
     actual_vlm = checkpoint_fingerprint.fingerprint_frozen_vlm(model_state)
     actual_action = checkpoint_fingerprint.fingerprint_trainable_action(model_state)
-    expected_vlm = (
-        provenance["source_vlm_fingerprint"]
-        if train_scope == "action_only"
-        else provenance["checkpoint_vlm_fingerprint"]
-    )
-    if actual_vlm != expected_vlm:
+    if actual_vlm != provenance["checkpoint_vlm_fingerprint"]:
         raise ValueError("Checkpoint VLM fingerprint differs from checkpoint provenance.")
     if actual_action != provenance["checkpoint_action_fingerprint"]:
         raise ValueError("Checkpoint action fingerprint differs from checkpoint provenance.")
-    if train_scope == "action_only" and actual_action == provenance["source_action_fingerprint"]:
-        raise ValueError("Checkpoint action path is unchanged from pi05_base.")
 
     checkpoint_assets = checkpoint_dir / "assets"
     norm_stats_path = checkpoint_assets / manifest["repo_id"] / "norm_stats.json"

@@ -8,6 +8,8 @@ Expected input layout (produced by `examples/rlbench/export_rlbench_split.py`):
       episode0/
         state.npy
         actions.npy
+        phase_before_action.npy
+        phase_after_action.npy
         meta.json
         effective_index.npz  # effective_v2 exports only
 
@@ -20,19 +22,27 @@ training pipeline. The vector layout is the 16D left-first joint-control layout:
 Each exported transition becomes one LeRobot frame: its mapped current images
 and measured state, plus the next retained node's commanded action. Effective
 physics_step gaps are not resampled; fps defines logical row timestamps only.
-Stage cleanup and training-row selection belong to the later oracle sidecar.
+The builder audits phases on this timeline and selects training episodes before assigning row indices.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
+import tempfile
+from typing import Literal
 
 from lerobot.common.datasets.lerobot_dataset import HF_LEROBOT_HOME
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 import numpy as np
 from PIL import Image
 import tyro
+
+from openpi.shared import rlbench_timing
+from openpi.training import config as train_config
+from openpi.training import oracle_phase_sidecar as oracle
 
 IMAGE_FEATURES = {
     "front_rgb": {
@@ -132,6 +142,7 @@ def validate_effective_index(episode_dir: Path, metadata: dict, num_frames: int)
             values = index[key]
             if values.shape != (num_nodes,) or not np.issubdtype(values.dtype, np.integer):
                 raise ValueError(f"Expected {key} to contain {num_nodes} integer node entries: {episode_dir}")
+        oracle.validate_raw_observation_rows(index["raw_observation_row"], num_nodes)
         physics_step = index["physics_step"]
         if physics_step[0] != 0 or np.any(physics_step[1:] <= physics_step[:-1]):
             raise ValueError(f"Effective physics_step must start at 0 and strictly increase: {episode_dir}")
@@ -216,16 +227,62 @@ def create_dataset(
     return dataset, dataset_root
 
 
+def _assess_export_episode(episode_dir: Path, replan_steps: int | None, *, phase_filter: bool) -> dict:
+    states, _, metadata = validate_episode_artifacts(episode_dir)
+    task = episode_dir.parent.name
+    match = re.fullmatch(r"episode(\d+)", episode_dir.name)
+    if match is None:
+        raise ValueError(f"Invalid source episode directory: {episode_dir}")
+    number = int(match[1])
+    if metadata.get("source_task_name", task) != task or metadata.get("source_episode_number", number) != number:
+        raise ValueError(f"Source identity differs from the export directory: {episode_dir}")
+    decision = None
+    if replan_steps is not None:
+        if metadata.get("phase_semantics") != oracle.PHASE_SEMANTICS:
+            raise ValueError(f"Expected {oracle.PHASE_SEMANTICS!r} phase semantics in {episode_dir / 'meta.json'}.")
+        before = np.load(episode_dir / "phase_before_action.npy", allow_pickle=False)
+        after = np.load(episode_dir / "phase_after_action.npy", allow_pickle=False)
+        phases = oracle.reconstruct_observation_phases(before, after)
+        decision = oracle.assess_source_episode(phases, len(states), replan_steps)
+    return oracle.build_episode_record(task, number, len(states), decision, phase_filter=phase_filter)
+
+
+def _write_frames(dataset: LeRobotDataset, episode_dirs: list[Path]) -> None:
+    try:
+        for episode_dir in episode_dirs:
+            states, actions, metadata = validate_episode_artifacts(episode_dir)
+            for idx in range(len(states)):
+                dataset.add_frame(
+                    {
+                        **{key: load_rgb(Path(metadata[key][idx])) for key in IMAGE_FEATURES},
+                        "state": states[idx],
+                        "actions": actions[idx],
+                        "task": str(metadata["task"]),
+                    }
+                )
+            dataset.save_episode()
+    finally:
+        dataset.stop_image_writer()
+
+
 def main(
     input_dir: str,
-    split: str,
+    split: Literal["train", "val", "test"],
     repo_id: str,
     fps: int = 20,
     output_root: str | None = None,
     push_to_hub: bool = False,  # noqa: FBT001, FBT002 - Tyro CLI option.
     image_writer_threads: int = 10,
     image_writer_processes: int = 5,
+    phase_filter: bool | None = None,
+    replan_steps: int | None = None,
 ) -> None:
+    """Build a LeRobot split and record the phase decision for each source episode.
+
+    Args:
+        phase_filter: Filter training episodes by default. Validation and test splits retain every audited episode.
+        replan_steps: Window used for phase auditing. Defaults to the active OCC_TIMING_FILE contract.
+    """
     input_root = Path(input_dir).expanduser().resolve()
     split_dir = input_root / split
     if not split_dir.is_dir():
@@ -236,40 +293,47 @@ def main(
         raise FileNotFoundError(f"No episode directories found under: {split_dir}")
     action_semantics = validate_export_semantics(episode_dirs)
 
-    dataset, dataset_root = create_dataset(
-        repo_id,
-        fps,
-        output_root=output_root,
-        image_writer_threads=image_writer_threads,
-        image_writer_processes=image_writer_processes,
-    )
+    dataset_root = (Path(output_root).expanduser().resolve() if output_root else HF_LEROBOT_HOME) / repo_id
+    if dataset_root.exists():
+        raise FileExistsError(f"Dataset already exists: {dataset_root}. Choose a new repo_id or output_root.")
 
-    total_frames = 0
-    task_names = set()
-    try:
-        for episode_dir in episode_dirs:
-            states, actions, metadata = validate_episode_artifacts(episode_dir)
-            task_prompt = str(metadata["task"])
-            task_names.add(task_prompt)
+    filter_enabled = split == "train" if phase_filter is None else phase_filter
+    if replan_steps is None:
+        if os.environ.get(rlbench_timing.OCC_TIMING_FILE_ENV):
+            replan_steps = rlbench_timing.load_runtime_contract().replan_steps
+        elif phase_filter is not False:
+            raise ValueError("Phase auditing requires --replan-steps or OCC_TIMING_FILE.")
+        # Explicit --phase-filter False with no timing can still import historical data without phase arrays.
+    if replan_steps is not None:
+        horizon = train_config.get_config(rlbench_timing.RLBENCH_CONFIG_NAME).model.action_horizon
+        if not 1 <= replan_steps <= horizon:
+            raise ValueError(f"Expected 1 <= replan_steps <= action_horizon ({horizon}), got {replan_steps}.")
 
-            for idx in range(len(states)):
-                dataset.add_frame(
-                    {
-                        "front_rgb": load_rgb(Path(metadata["front_rgb"][idx])),
-                        "wrist_left_rgb": load_rgb(Path(metadata["wrist_left_rgb"][idx])),
-                        "wrist_right_rgb": load_rgb(Path(metadata["wrist_right_rgb"][idx])),
-                        "state": states[idx],
-                        "actions": actions[idx],
-                        "task": task_prompt,
-                    }
-                )
-            dataset.save_episode()
-            total_frames += len(states)
-    finally:
-        dataset.stop_image_writer()
+    episodes = [_assess_export_episode(path, replan_steps, phase_filter=filter_enabled) for path in episode_dirs]
+    written = [path for path, record in zip(episode_dirs, episodes, strict=True) if record["written_to_repo"]]
+    if not written:
+        raise ValueError(f"Phase filtering excluded all {len(episodes)} source episodes.")
+    report = oracle.make_build_report(split, action_semantics, replan_steps, episodes, phase_filter=filter_enabled)
+
+    dataset_root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dataset_root.parent, prefix=f".{dataset_root.name}-") as temporary:
+        dataset, staged = create_dataset(
+            repo_id,
+            fps,
+            output_root=temporary,
+            image_writer_threads=image_writer_threads,
+            image_writer_processes=image_writer_processes,
+        )
+        _write_frames(dataset, written)
+        if dataset.meta.total_frames != report["num_dataset_rows"] or dataset.meta.total_episodes != len(written):
+            raise ValueError("Written LeRobot rows or episodes differ from the build report.")
+        (staged / oracle.BUILD_REPORT_PATH).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        staged.rename(dataset_root)
 
     if push_to_hub:
-        dataset.push_to_hub(tags=["rlbench", "bimanual", "joint-control"], private=False)
+        LeRobotDataset(repo_id, root=dataset_root).push_to_hub(
+            tags=["rlbench", "bimanual", "joint-control"], private=False
+        )
 
     print(
         json.dumps(
@@ -278,11 +342,12 @@ def main(
                 "split": split,
                 "repo_id": repo_id,
                 "dataset_root": str(dataset_root),
-                "num_episodes": len(episode_dirs),
-                "num_frames": total_frames,
-                "num_tasks": len(task_names),
+                "num_episodes": len(written),
+                "num_frames": report["num_dataset_rows"],
+                "num_tasks": dataset.meta.total_tasks,
                 "action_semantics": action_semantics,
                 "vector_layout": JOINT16_DIM_NAMES,
+                "build_report": str(dataset_root / oracle.BUILD_REPORT_PATH),
             },
             ensure_ascii=False,
             indent=2,

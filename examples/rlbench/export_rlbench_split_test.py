@@ -63,8 +63,9 @@ def _write_episode(data_dir, number, demo):
 
 class TestExportRLBenchSplit(unittest.TestCase):
     def test_action_and_phase_alignment(self):
+        demo = [_obs(1.0, 10.0, 1, physics_step=0), _obs(2.0, 20.0, 2, physics_step=1)]
         states, actions, phase_before, phase_after = exporter.extract_transitions(
-            [_obs(1.0, 10.0, 1), _obs(2.0, 20.0, 2)]
+            demo, exporter.build_effective_index(demo)
         )
 
         np.testing.assert_array_equal(states[0, :7], np.full(7, 1.0))
@@ -115,7 +116,7 @@ class TestExportRLBenchSplit(unittest.TestCase):
         np.testing.assert_array_equal(after, [2, 2, 3, 4])
 
     def test_invalid_physics_steps_are_ambiguous(self):
-        for steps in ((None, 1), (0, True), (0, 1.0), (1, 2), (0, -1)):
+        for steps in ((), (0,), (None, 1), (0, True), (0, 1.0), (1, 2), (0, -1)):
             with self.subTest(steps=steps), self.assertRaises(exporter.TimingAmbiguityError):
                 exporter.build_effective_index([_obs(1.0, 10.0, 1, physics_step=step) for step in steps])
 
@@ -164,7 +165,6 @@ class TestExportRLBenchSplit(unittest.TestCase):
                 str(output),
                 "--tasks",
                 "fixture",
-                "--effective_commands",
             ]
             with mock.patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()):
                 exporter.main()
@@ -188,6 +188,9 @@ class TestExportRLBenchSplit(unittest.TestCase):
             self.assertEqual(np.load(episode / "actions.npy").shape, (4, 16))
 
             report = json.loads((output / "export_report.json").read_text())
+            self.assertEqual(report["action_semantics"], exporter.EFFECTIVE_ACTION_SEMANTICS)
+            with mock.patch("sys.argv", argv), self.assertRaises(FileExistsError):
+                exporter.main()
             self.assertEqual(report["total_episodes"], 1)
             self.assertEqual(report["total_transitions"], 4)
             self.assertEqual(report["total_pending_episodes"], 1)
@@ -196,19 +199,28 @@ class TestExportRLBenchSplit(unittest.TestCase):
             self.assertIn("Different commands at one physics step", pending[0]["reason"])
             self.assertFalse((episode.parent / "episode1").exists())
 
-    def test_legacy_export_does_not_require_physics_step(self):
+    def test_interrupted_split_is_not_published(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = _write_episode(root / "raw", 0, [_obs(1.0, 10.0, 1), _obs(2.0, 20.0, 2)])
+            _write_episode(root / "raw", 0, _effective_demo())
+            demo = _effective_demo()
+            del demo[-1].misc["phase_type"]
+            _write_episode(root / "raw", 1, demo)
             output = root / "export"
-            summary = exporter.export_episode(source, output, "fixture")
-            metadata = json.loads((output / "meta.json").read_text())
-            self.assertEqual(summary["num_observations"], 2)
-            self.assertEqual(summary["num_transitions"], 1)
-            self.assertEqual(metadata["action_semantics"], exporter.ACTION_SEMANTICS)
-            self.assertIsNone(metadata["effective_index_file"])
-            self.assertFalse((output / "effective_index.npz").exists())
-            np.testing.assert_array_equal(np.load(output / "actions.npy")[:, 0], [20.0])
+            argv = [
+                "export",
+                "--data_dir",
+                str(root / "raw"),
+                "--split",
+                "train",
+                "--tasks",
+                "fixture",
+                "--output_dir",
+                str(output),
+            ]
+            with mock.patch("sys.argv", argv), self.assertRaisesRegex(ValueError, "Missing phase_type"):
+                exporter.main()
+            self.assertFalse(output.exists())
 
     def test_invalid_data_still_raises_before_creating_episode_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -218,7 +230,7 @@ class TestExportRLBenchSplit(unittest.TestCase):
             source = _write_episode(root / "raw", 0, demo)
             output = root / "export"
             with self.assertRaisesRegex(ValueError, "Missing phase_type"):
-                exporter.export_episode(source, output, "fixture", effective_commands=True)
+                exporter.export_episode(source, output, "fixture")
             self.assertFalse(output.exists())
 
 

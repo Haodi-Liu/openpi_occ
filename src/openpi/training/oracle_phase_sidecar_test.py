@@ -65,24 +65,7 @@ def sealed_sidecar(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
             range(oracle.LEGACY_EXPECTED_EPISODES_PER_TASK), key=lambda value: f"episode{value}"
         ):
             prompt = f"Synthetic overall instruction for {task}."
-            rows = np.arange(len(raw))
-            if manual := oracle.MANUAL_RAW_BOUNDARIES.get((task, episode_number)):
-                rows = np.concatenate(
-                    [
-                        np.arange(8),
-                        np.arange(manual[0], manual[0] + 10),
-                        np.arange(manual[1], manual[1] + 10),
-                        np.arange(manual[2], manual[2] + 8),
-                    ]
-                )
-            decision = oracle.assess_source_episode(
-                raw,
-                len(raw) - 1,
-                10,
-                source_task_name=task,
-                source_episode_number=episode_number,
-                raw_observation_row=rows,
-            )
+            decision = oracle.assess_source_episode(raw, len(raw) - 1, 10)
             assert decision.included
             episodes.append(
                 oracle.make_episode_audit(
@@ -95,7 +78,6 @@ def sealed_sidecar(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
                     raw_phases=raw,
                     decision=decision,
                     replan_steps=10,
-                    raw_observation_row=rows,
                 )
             )
             records.extend(
@@ -212,13 +194,7 @@ def test_unmappable_episode_is_excluded(raw: np.ndarray, reason: str) -> None:
 def test_first_transitions_repair_excluded_episode_and_round_trip(tmp_path: pathlib.Path, raw: np.ndarray) -> None:
     automatic = oracle.assess_episode(raw, len(raw) - 1, 10)
     assert not automatic.included
-    decision = oracle.assess_source_episode(
-        raw,
-        len(raw) - 1,
-        10,
-        source_task_name="bimanual_pick_fork",
-        source_episode_number=91,
-    )
+    decision = oracle.assess_source_episode(raw, len(raw) - 1, 10)
     assert decision.included
     assert decision.boundaries == (20, 60, 100)
     assert decision.cleaned.clean[40] == 2  # Ignore the later return to phase 1.
@@ -253,78 +229,9 @@ def test_first_transitions_repair_excluded_episode_and_round_trip(tmp_path: path
     ],
 )
 def test_first_transition_fallback_keeps_unusable_episodes_excluded(raw: np.ndarray) -> None:
-    decision = oracle.assess_source_episode(
-        raw,
-        len(raw) - 1,
-        10,
-        source_task_name="bimanual_pick_fork",
-        source_episode_number=91,
-    )
+    decision = oracle.assess_source_episode(raw, len(raw) - 1, 10)
     assert not decision.included
     assert not decision.anchors
-
-
-@pytest.mark.parametrize(
-    ("task", "episode_number", "expected"),
-    [
-        ("bimanual_pick_fork", 90, (40, 72, 85)),
-        ("bimanual_pick_plate", 12, (33, 71, 82)),
-        ("bimanual_pick_plate", 49, (37, 70, 86)),
-        ("bimanual_pick_plate", 68, (27, 70, 85)),
-    ],
-)
-def test_manual_raw_boundaries_map_to_effective_nodes_and_round_trip(
-    tmp_path: pathlib.Path,
-    task: str,
-    episode_number: int,
-    expected: tuple[int, ...],
-) -> None:
-    rows = np.arange(0, 300, 3)  # Several manual boundary frames lie inside merged zero-step groups.
-    raw = np.ones(len(rows), dtype=np.int8)
-    decision = oracle.assess_source_episode(
-        raw,
-        len(raw) - 1,
-        10,
-        source_task_name=task,
-        source_episode_number=episode_number,
-        raw_observation_row=rows,
-    )
-    assert decision.included
-    assert decision.phase_source == "manual_raw_boundaries"
-    assert decision.boundaries == expected
-    for phase, boundary in enumerate(expected, start=2):
-        assert decision.cleaned.clean[boundary - 1] == phase - 1
-        assert decision.cleaned.clean[boundary] == phase
-    kwargs = {
-        "source_task_name": task,
-        "source_episode_number": episode_number,
-        "lerobot_episode_index": 0,
-        "global_start_index": 0,
-        "overall_instruction": "Pick up the object.",
-        "raw_phases": raw,
-        "decision": decision,
-    }
-    audit = oracle.make_episode_audit(**kwargs, replan_steps=10, raw_observation_row=rows)
-    records = oracle.make_annotation_records(**kwargs)
-    _write_sidecar(tmp_path / "sidecar", [audit], records)
-    _, loaded_records, quality = oracle.load_and_validate_sidecar(tmp_path / "sidecar")
-    assert loaded_records == records
-    assert quality["episodes"][0]["raw_observation_row"] == rows.tolist()
-
-
-def test_manual_boundaries_override_an_automatic_pass() -> None:
-    raw = _phases((1, 50), (2, 50), (3, 50), (4, 150))
-    assert oracle.assess_episode(raw, len(raw) - 1, 10).included
-    decision = oracle.assess_source_episode(
-        raw,
-        len(raw) - 1,
-        10,
-        source_task_name="bimanual_pick_fork",
-        source_episode_number=90,
-    )
-    assert decision.included
-    assert decision.boundaries == (120, 214, 253)
-    assert decision.phase_source == "manual_raw_boundaries"
 
 
 @pytest.fixture

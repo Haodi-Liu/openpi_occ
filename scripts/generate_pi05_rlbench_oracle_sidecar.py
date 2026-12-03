@@ -60,7 +60,7 @@ def _validate_source_layout(split_dir: pathlib.Path) -> list[pathlib.Path]:
 
 def _load_source_episode(
     episode_dir: pathlib.Path,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     required_paths = {
         name: episode_dir / name
         for name in (
@@ -93,7 +93,7 @@ def _load_source_episode(
     raw_phases = oracle.reconstruct_observation_phases(phase_before, phase_after)
     if len(raw_phases) != len(states) + 1:
         raise ValueError(f"Phase/action length mismatch in {episode_dir}.")
-    return states, actions, phase_before, phase_after, metadata
+    return states, actions, raw_phases, metadata
 
 
 def _strict_metadata_int(value: Any, name: str) -> int:
@@ -256,6 +256,21 @@ def main(args: Args) -> None:
     dataset = LeRobotDataset(args.repo_id)
     if dataset_metadata.root.resolve() != dataset.root.resolve():
         raise ValueError("LeRobot metadata and rows resolved to different dataset roots.")
+    report_path = dataset.root / oracle.BUILD_REPORT_PATH
+    build_report = None
+    phase_filter = False
+    audited_k = None
+    if report_path.is_file():
+        build_report = json.loads(report_path.read_text(encoding="utf-8"))
+        if not isinstance(build_report, dict):
+            raise ValueError(f"Expected a LeRobot build report object in {report_path}.")
+        phase_filter = build_report["phase_filtering_enabled"]
+        audited_k = build_report["replan_steps"]
+        if not isinstance(phase_filter, bool) or (phase_filter and audited_k is None):
+            raise ValueError("Invalid phase filtering settings in the LeRobot build report.")
+        if audited_k is not None and audited_k != timing.replan_steps:
+            raise ValueError(f"Build report K={audited_k} differs from runtime K={timing.replan_steps}.")
+
     hf_dataset = dataset.hf_dataset
     dataset_fingerprint = getattr(hf_dataset, "_fingerprint", None)
     if dataset_fingerprint is None:
@@ -281,9 +296,27 @@ def main(args: Args) -> None:
     records: list[dict[str, Any]] = []
     episode_audits: list[dict[str, Any]] = []
     global_cursor = 0
-    for expected_episode_index, episode_dir in enumerate(episode_dirs):
-        states, actions, phase_before, phase_after, metadata = _load_source_episode(episode_dir)
+    build_records = []
+    for episode_dir in episode_dirs:
+        states, actions, raw_phases, metadata = _load_source_episode(episode_dir)
         task_name, episode_number, task_prompt = _validate_source_metadata(episode_dir, metadata, len(actions))
+        raw_observation_row = _load_raw_observation_rows(episode_dir, metadata)
+        decision = oracle.assess_source_episode(raw_phases, len(actions), timing.replan_steps)
+        if build_report is not None:
+            if metadata.get("action_semantics") != build_report["action_semantics"]:
+                raise ValueError(f"Build report action semantics differ from {episode_dir}.")
+            build_records.append(
+                oracle.build_episode_record(
+                    task_name,
+                    episode_number,
+                    len(actions),
+                    decision if audited_k is not None else None,
+                    phase_filter=phase_filter,
+                )
+            )
+        if phase_filter and not decision.included:
+            continue
+        expected_episode_index = len(episode_audits)
         verify_lerobot_episode_identity(
             global_start_index=global_cursor,
             expected_episode_index=expected_episode_index,
@@ -296,16 +329,6 @@ def main(args: Args) -> None:
             frame_indices=frame_indices,
             task_indices=task_indices,
             task_prompts=task_prompts,
-        )
-        raw_phases = oracle.reconstruct_observation_phases(phase_before, phase_after)
-        raw_observation_row = _load_raw_observation_rows(episode_dir, metadata)
-        decision = oracle.assess_source_episode(
-            raw_phases,
-            len(actions),
-            timing.replan_steps,
-            source_task_name=task_name,
-            source_episode_number=episode_number,
-            raw_observation_row=raw_observation_row,
         )
         episode_audits.append(
             oracle.make_episode_audit(
@@ -345,6 +368,12 @@ def main(args: Args) -> None:
         )
         global_cursor += len(actions)
 
+    if build_report is not None:
+        expected_report = oracle.make_build_report(
+            "train", build_report["action_semantics"], audited_k, build_records, phase_filter=phase_filter
+        )
+        if build_report != expected_report:
+            raise ValueError("LeRobot build report differs from the ordered source episodes and their phase decisions.")
     if global_cursor != dataset_rows:
         raise ValueError(f"Source export has {global_cursor} rows but LeRobot has {dataset_rows}.")
     quality = oracle.make_quality_report(episode_audits)

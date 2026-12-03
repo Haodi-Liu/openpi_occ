@@ -127,37 +127,26 @@ def save_state(
     provenance = data_config.checkpoint_provenance
     checkpoint_provenance = None
     if provenance is not None:
-        # Training checks still use the current, unaveraged parameters.
-        frozen_vlm_fingerprint = checkpoint_fingerprint.fingerprint_frozen_vlm(state.params)
-        action_fingerprint = checkpoint_fingerprint.fingerprint_trainable_action(state.params)
+        protocol = provenance.get("action_trainable_protocol")
+        if protocol != oracle.FULL_MODEL_TRAINABLE_PROTOCOL:
+            raise ValueError(f"Unsupported action_trainable_protocol: {protocol!r}.")
+        vlm_fingerprint = checkpoint_fingerprint.fingerprint_frozen_vlm(params)
+        action_fingerprint = checkpoint_fingerprint.fingerprint_trainable_action(params)
         checkpoint_provenance = {
             **provenance,
             "checkpoint_step": step,
-            "checkpoint_action_fingerprint": (
-                checkpoint_fingerprint.fingerprint_trainable_action(params)
-                if state.ema_params is not None
-                else action_fingerprint
-            ),
+            "checkpoint_vlm_fingerprint": vlm_fingerprint,
+            "checkpoint_action_fingerprint": action_fingerprint,
         }
-        protocol = provenance.get("action_trainable_protocol")
-        if protocol == oracle.ACTION_TRAINABLE_PROTOCOL:
-            if frozen_vlm_fingerprint != provenance["source_vlm_fingerprint"]:
-                raise ValueError("Frozen source VLM changed during action training; refusing to save.")
-            if action_fingerprint == provenance["source_action_fingerprint"]:
-                raise ValueError("No allowlisted action parameter changed during training; refusing to save.")
-        elif protocol == oracle.FULL_MODEL_TRAINABLE_PROTOCOL:
-            checkpoint_provenance["checkpoint_vlm_fingerprint"] = (
-                checkpoint_fingerprint.fingerprint_frozen_vlm(params)
-                if state.ema_params is not None
-                else frozen_vlm_fingerprint
-            )
-            logging.info(
-                "Full-model checkpoint audit: vlm_changed=%s, action_changed=%s.",
-                frozen_vlm_fingerprint != provenance["source_vlm_fingerprint"],
-                action_fingerprint != provenance["source_action_fingerprint"],
-            )
-        else:
-            raise ValueError(f"Unsupported action_trainable_protocol: {protocol!r}.")
+        # Audit changes to the live training weights independently of the exported EMA.
+        if state.ema_params is not None:
+            vlm_fingerprint = checkpoint_fingerprint.fingerprint_frozen_vlm(state.params)
+            action_fingerprint = checkpoint_fingerprint.fingerprint_trainable_action(state.params)
+        logging.info(
+            "Full-model checkpoint audit: vlm_changed=%s, action_changed=%s.",
+            vlm_fingerprint != provenance["source_vlm_fingerprint"],
+            action_fingerprint != provenance["source_action_fingerprint"],
+        )
 
     def save_assets(directory: epath.Path):
         # Save the normalization stats.
