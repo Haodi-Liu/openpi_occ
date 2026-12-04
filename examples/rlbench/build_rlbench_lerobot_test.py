@@ -68,6 +68,8 @@ def test_effective_export_roundtrip_preserves_rows_and_logical_timing(tmp_path, 
     )
 
     report = json.loads((output_root / repo_id / oracle.BUILD_REPORT_PATH).read_text())
+    assert "idle_compression" not in report
+    assert all("written_num_actions" not in record for record in report["episodes"])
     assert report["phase_failed_episode_count"] is None
     assert report["episodes"][0]["phase_source"] == "not_audited"
     dataset = builder.LeRobotDataset(
@@ -134,9 +136,12 @@ def _write_phase_episode(path, phases, offset):
     states, actions, metadata = make_effective_episode(path, offset)
     n = len(phases) - 1
     for key, values in (("state", states), ("actions", actions)):
-        np.save(path / f"{key}.npy", np.repeat(values[:1], n, axis=0))
+        rows = np.repeat(values[:1], n, axis=0)
+        rows[:, 0] += np.arange(n) * 1e-5  # Distinguish source rows below the idle threshold.
+        np.save(path / f"{key}.npy", rows)
     for key in builder.IMAGE_FEATURES:
-        metadata[key] = [metadata[key][0]] * n
+        paths = metadata[key]
+        metadata[key] = [paths[t % len(paths)] for t in range(n)]
     metadata.update(
         source_task_name=path.parent.name,
         source_episode_number=int(path.name.removeprefix("episode")),
@@ -155,6 +160,41 @@ def _write_phase_episode(path, phases, offset):
     )
     np.save(path / "phase_before_action.npy", phases[:-1])
     np.save(path / "phase_after_action.npy", phases[1:])
+
+
+def test_idle_selection_preserves_motion_gripper_edges_and_phase_transitions():
+    states = np.zeros((16, 16), dtype=np.float32)
+    actions = np.zeros_like(states)
+    # Differences are with the previous source row, even after dropping an idle row.
+    states[:, 0] = np.arange(16) * 0.0625
+    actions[3:, 6] = 0.125  # Exactly at the tolerance.
+    states[6:, 14] = 0.25  # Right arm still moving with a fixed command.
+    actions[9:, 15] = 1
+    actions[11:, 7] = 1
+    phases = np.ones(17, dtype=int)
+    phases[14:] = 2  # Row 13 crosses a phase boundary while both arms are still.
+
+    def select(cap):
+        return builder._select_non_idle_indices(states, actions, phases[:-1], phases[1:], cap, 0.125)  # noqa: SLF001
+
+    np.testing.assert_array_equal(select(0), [0, 3, 6, 9, 11, 13])
+    np.testing.assert_array_equal(select(1), [0, 1, 3, 4, 6, 7, 9, 10, 11, 12, 13, 14])
+
+
+def test_compression_requires_phase_audited_effective_training_data(tmp_path, monkeypatch):
+    monkeypatch.delenv("OCC_TIMING_FILE", raising=False)
+    export = tmp_path / "export"
+    make_effective_episode(export / "train" / "bimanual_pick_plate" / "episode0")
+    build = partial(builder.main, str(export), "train", "local/compressed", output_root=str(tmp_path))
+    with pytest.raises(ValueError, match="phase-filtered effective_v2"):
+        build(phase_filter=False, max_idle_run=3)
+    with pytest.raises(ValueError, match="phase semantics"):
+        build(replan_steps=20, max_idle_run=3)
+    with pytest.raises(ValueError, match="max_idle_run"):
+        build(replan_steps=20, max_idle_run=-1)
+    with pytest.raises(ValueError, match="idle_joint_tol"):
+        build(replan_steps=20, max_idle_run=3, idle_joint_tol=-1)
+    assert not (tmp_path / "local/compressed").exists()
 
 
 @pytest.mark.parametrize("split", ["train", "val", "test"])
@@ -207,6 +247,48 @@ def test_build_audits_and_binds_written_episode_order(tmp_path, monkeypatch, spl
     second = records[len(phases[0]) - 1]
     assert (second["source_episode_number"], second["episode_index"], second["frame_index"]) == (2, 1, 0)
     assert second["global_index"] == quality["episodes"][1]["global_start_index"] == len(phases[0]) - 1
+
+    # Use the same B1-allowlisted source and K for both builds. Only D2 changes the row binding.
+    cap_id = "local/phases_cap3"
+    cap_root = output_root / cap_id
+    builder.main(
+        str(export),
+        split,
+        cap_id,
+        output_root=str(output_root),
+        max_idle_run=3,
+        image_writer_threads=0,
+        image_writer_processes=0,
+    )
+    compressed = builder.LeRobotDataset(cap_id, root=cap_root)
+    cap_report = json.loads((cap_root / oracle.BUILD_REPORT_PATH).read_text())
+    counts = [r["written_num_actions"] for r in cap_report["episodes"]]
+    assert counts[:2] == [16, 0]
+    assert sum(counts) == compressed.meta.total_frames == cap_report["num_dataset_rows"]
+    assert cap_report["idle_compression"] == {
+        "max_idle_run": 3,
+        "idle_joint_tol": 1e-3,
+        "source_dataset_rows": report["num_dataset_rows"],
+        "written_dataset_rows": sum(counts),
+    }
+    for before, after in zip(report["episodes"], cap_report["episodes"], strict=True):
+        assert before == {key: value for key, value in after.items() if key != "written_num_actions"}
+    states, actions, metadata = builder.validate_episode_artifacts(export / split / task / "episode0")
+    for written_index, source_index in enumerate((0, 1, 2, 3, 11, 12, 13, 14, 23, 24, 25, 26, 35, 36, 37, 38)):
+        row = compressed.hf_dataset[written_index]
+        assert row["frame_index"].item() == written_index
+        assert row["timestamp"].item() == pytest.approx(written_index / 20)
+        np.testing.assert_array_equal(row["state"], states[source_index])
+        np.testing.assert_array_equal(row["actions"], actions[source_index])
+        for key in builder.IMAGE_FEATURES:
+            expected = builder.load_rgb(Path(metadata[key][source_index]))
+            np.testing.assert_allclose(row[key].numpy().transpose(1, 2, 0) * 255, expected, atol=1e-5)
+    with monkeypatch.context() as patch:
+        patch.setattr(generator, "LeRobotDataset", partial(builder.LeRobotDataset, root=cap_root))
+        patch.setattr(generator, "LeRobotDatasetMetadata", partial(generator.LeRobotDatasetMetadata, root=cap_root))
+        with pytest.raises(ValueError, match="LeRobot (dataset ends inside|episode_index mismatch)"):
+            generator.main(generator.Args(cap_id, str(export), str(tmp_path / "cap3_sidecar")))
+
     report["episodes"][2]["boundaries"][0] += 1
     report_file.write_text(json.dumps(report))
     with pytest.raises(ValueError, match="build report differs"):

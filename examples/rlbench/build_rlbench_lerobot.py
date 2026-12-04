@@ -19,10 +19,9 @@ training pipeline. The vector layout is the 16D left-first joint-control layout:
     [left_joint_positions(7), left_gripper_open(1),
      right_joint_positions(7), right_gripper_open(1)]
 
-Each exported transition becomes one LeRobot frame: its mapped current images
-and measured state, plus the next retained node's commanded action. Effective
-physics_step gaps are not resampled; fps defines logical row timestamps only.
-The builder audits phases on this timeline and selects training episodes before assigning row indices.
+Each written frame keeps the images, measured state, and action of the same
+source transition. The builder audits the full timeline before optional idle
+compression. The fps sets logical row timestamps without resampling physics_step gaps.
 """
 
 from __future__ import annotations
@@ -95,6 +94,7 @@ VECTOR_FEATURES = {
 }
 
 JOINT16_GRIPPER_IDXS = (7, 15)
+JOINT16_JOINT_IDXS = np.r_[0:7, 8:15]
 GRIPPER_VALUE_ATOL = 1e-5
 RAW_ACTION_SEMANTICS = "executed_joint_target_commanded_gripper"
 EFFECTIVE_ACTION_SEMANTICS = "executed_joint_target_commanded_gripper_effective_v2"
@@ -247,11 +247,45 @@ def _assess_export_episode(episode_dir: Path, replan_steps: int | None, *, phase
     return oracle.build_episode_record(task, number, len(states), decision, phase_filter=phase_filter)
 
 
-def _write_frames(dataset: LeRobotDataset, episode_dirs: list[Path]) -> None:
+def _select_non_idle_indices(
+    states: np.ndarray,
+    actions: np.ndarray,
+    phase_before: np.ndarray,
+    phase_after: np.ndarray,
+    max_idle_run: int,
+    joint_tol: float,
+) -> np.ndarray:
+    """Keep the first row and up to max_idle_run consecutive idle steps between motions or phase changes."""
+    joint_command_delta = np.diff(actions[:, JOINT16_JOINT_IDXS], axis=0)
+    joint_state_delta = np.diff(states[:, JOINT16_JOINT_IDXS], axis=0)
+    grippers = actions[:, JOINT16_GRIPPER_IDXS]
+    idle = (
+        (np.abs(joint_command_delta) < joint_tol).all(axis=1)
+        & (np.abs(joint_state_delta) < joint_tol).all(axis=1)
+        & (grippers[1:] == grippers[:-1]).all(axis=1)
+        & (phase_before[1:] == phase_after[1:])
+    )
+    keep = np.ones(len(states), dtype=bool)
+    run = 0
+    for index, is_idle in enumerate(idle, start=1):
+        run = run + 1 if is_idle else 0
+        keep[index] = run <= max_idle_run
+    return np.flatnonzero(keep)
+
+
+def _write_frames(
+    dataset: LeRobotDataset, episode_dirs: list[Path], *, max_idle_run: int | None, idle_joint_tol: float
+) -> dict[Path, int]:
+    written_counts = {}
     try:
         for episode_dir in episode_dirs:
             states, actions, metadata = validate_episode_artifacts(episode_dir)
-            for idx in range(len(states)):
+            indices: range | np.ndarray = range(len(states))
+            if max_idle_run is not None:
+                before = np.load(episode_dir / "phase_before_action.npy", allow_pickle=False)
+                after = np.load(episode_dir / "phase_after_action.npy", allow_pickle=False)
+                indices = _select_non_idle_indices(states, actions, before, after, max_idle_run, idle_joint_tol)
+            for idx in indices:
                 dataset.add_frame(
                     {
                         **{key: load_rgb(Path(metadata[key][idx])) for key in IMAGE_FEATURES},
@@ -261,8 +295,10 @@ def _write_frames(dataset: LeRobotDataset, episode_dirs: list[Path]) -> None:
                     }
                 )
             dataset.save_episode()
+            written_counts[episode_dir] = len(indices)
     finally:
         dataset.stop_image_writer()
+    return written_counts
 
 
 def main(
@@ -276,12 +312,16 @@ def main(
     image_writer_processes: int = 5,
     phase_filter: bool | None = None,
     replan_steps: int | None = None,
+    max_idle_run: int | None = None,
+    idle_joint_tol: float = 1e-3,
 ) -> None:
     """Build a LeRobot split and record the phase decision for each source episode.
 
     Args:
         phase_filter: Filter training episodes by default. Validation and test splits retain every audited episode.
         replan_steps: Window used for phase auditing. Defaults to the active OCC_TIMING_FILE contract.
+        max_idle_run: Optional cap on consecutive idle steps in phase-filtered effective_v2 training data.
+        idle_joint_tol: Per-joint command and state change threshold in radians for idle compression.
     """
     input_root = Path(input_dir).expanduser().resolve()
     split_dir = input_root / split
@@ -309,6 +349,19 @@ def main(
         if not 1 <= replan_steps <= horizon:
             raise ValueError(f"Expected 1 <= replan_steps <= action_horizon ({horizon}), got {replan_steps}.")
 
+    if max_idle_run is not None:
+        if isinstance(max_idle_run, bool) or not isinstance(max_idle_run, int | np.integer) or max_idle_run < 0:
+            raise ValueError("max_idle_run must be a non-negative integer.")
+        if not np.isfinite(idle_joint_tol) or idle_joint_tol < 0:
+            raise ValueError("idle_joint_tol must be finite and non-negative.")
+        if (
+            split != "train"
+            or action_semantics != EFFECTIVE_ACTION_SEMANTICS
+            or not filter_enabled
+            or replan_steps is None
+        ):
+            raise ValueError("Idle compression requires phase-filtered effective_v2 training data and an audit K.")
+
     episodes = [_assess_export_episode(path, replan_steps, phase_filter=filter_enabled) for path in episode_dirs]
     written = [path for path, record in zip(episode_dirs, episodes, strict=True) if record["written_to_repo"]]
     if not written:
@@ -324,7 +377,18 @@ def main(
             image_writer_threads=image_writer_threads,
             image_writer_processes=image_writer_processes,
         )
-        _write_frames(dataset, written)
+        written_counts = _write_frames(dataset, written, max_idle_run=max_idle_run, idle_joint_tol=idle_joint_tol)
+        if max_idle_run is not None:
+            for path, record in zip(episode_dirs, episodes, strict=True):
+                record["written_num_actions"] = written_counts.get(path, 0)
+            total_rows = sum(written_counts.values())
+            report["idle_compression"] = {
+                "max_idle_run": int(max_idle_run),
+                "idle_joint_tol": float(idle_joint_tol),
+                "source_dataset_rows": report["num_dataset_rows"],
+                "written_dataset_rows": total_rows,
+            }
+            report["num_dataset_rows"] = total_rows
         if dataset.meta.total_frames != report["num_dataset_rows"] or dataset.meta.total_episodes != len(written):
             raise ValueError("Written LeRobot rows or episodes differ from the build report.")
         (staged / oracle.BUILD_REPORT_PATH).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
